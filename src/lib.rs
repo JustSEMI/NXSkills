@@ -63,7 +63,7 @@ type BlockKey = (String, i32, i32, i32);
 
 const PLUGIN_AUTHOR: &str = "JustSEMI";
 const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PLUGIN_BUILD: u32 = 9;
+pub const PLUGIN_BUILD: u32 = 10;
 const PERM_USE: &str = "nxskills:use";
 const PERM_ADMIN: &str = "nxskills:admin";
 const MAX_TRACKED_HITS: usize = 512;
@@ -1076,7 +1076,7 @@ impl CommandHandler for SkillsVersionCmd {
             tr(
                 lang,
                 "Ketik /sk help untuk daftar perintah.",
-                "Run /sk help for available commands.",
+                "Run /nxskills help for available commands.",
             ),
             COLOR_MUTED,
         ));
@@ -1105,26 +1105,30 @@ impl CommandHandler for SkillsHelpCmd {
         );
         let entries = match lang {
             Lang::Id => [
-                "/sk : buka menu Pohon Skill",
-                "/sk <cabang> : buka cabang (ID atau EN, mis. tambang / mining)",
-                "/sk bar : tampilkan/sembunyikan bar level di atas hotbar",
-                "/sk vein : aktifkan/matikan Vein Miner saat jongkok",
-                "/sk feller : aktifkan/matikan Tebang Tuntas saat jongkok",
-                "/sk top : lihat 10 pemain level tertinggi",
-                "/sk info : ringkasan level dan bonus aktif",
-                "/sk reset [cabang|all] : kembalikan poin satu cabang atau semua",
-                "/sk version : info versi dan pembuat plugin",
+                "/nxskills : buka menu Pohon Skill",
+                "/nxskills help : tampilkan bantuan perintah",
+                "/nxskills <cabang> : buka cabang (ID atau EN, mis. tambang / mining)",
+                "/nxskills bar : tampilkan/sembunyikan bar level di atas hotbar",
+                "/nxskills vein : aktifkan/matikan Vein Miner saat jongkok",
+                "/nxskills feller : aktifkan/matikan Tebang Tuntas saat jongkok",
+                "/nxskills top : lihat 10 pemain level tertinggi",
+                "/nxskills info : ringkasan level dan bonus aktif",
+                "/nxskills reset [cabang|all] : kembalikan poin satu cabang atau semua",
+                "/nxskills version : info versi dan pembuat plugin",
+                "Alias: /sk, /skills, /skill, /skilltree",
             ],
             Lang::En => [
-                "/sk : open the skill tree menu",
-                "/sk <branch> : open a branch (EN or ID, e.g. mining / tambang)",
-                "/sk bar : toggle the hotbar progress bar",
-                "/sk vein : toggle crouch Vein Miner",
-                "/sk feller : toggle crouch Tree Feller",
-                "/sk top : show the top 10 players by level",
-                "/sk info : show level progress and active bonuses",
-                "/sk reset [branch|all] : refund one branch or all skill points",
-                "/sk version : show plugin version and author",
+                "/nxskills : open the skill tree menu",
+                "/nxskills help : show command help",
+                "/nxskills <branch> : open a branch (EN or ID, e.g. mining / tambang)",
+                "/nxskills bar : toggle the hotbar progress bar",
+                "/nxskills vein : toggle crouch Vein Miner",
+                "/nxskills feller : toggle crouch Tree Feller",
+                "/nxskills top : show the top 10 players by level",
+                "/nxskills info : show level progress and active bonuses",
+                "/nxskills reset [branch|all] : refund one branch or all skill points",
+                "/nxskills version : show plugin version and author",
+                "Aliases: /sk, /skills, /skill, /skilltree",
             ],
         };
         for line in entries {
@@ -1133,14 +1137,14 @@ impl CommandHandler for SkillsHelpCmd {
         if sender.has_permission(PERM_ADMIN.to_string()).await {
             let admin_lines = match lang {
                 Lang::Id => [
-                    "/sk admin grant <nama> <1-50> : tambah poin bonus (OP)",
-                    "/sk admin reset <nama> : reset skill pemain (OP)",
-                    "/sk admin reload : muat ulang config.toml (OP)",
+                    "/nxskills admin grant <nama> <1-50> : tambah poin bonus (OP)",
+                    "/nxskills admin reset <nama> : reset skill pemain (OP)",
+                    "/nxskills admin reload : muat ulang config.toml (OP)",
                 ],
                 Lang::En => [
-                    "/sk admin grant <player> <1-50> : grant bonus points (OP)",
-                    "/sk admin reset <player> : reset a player's skills (OP)",
-                    "/sk admin reload : reload config.toml (OP)",
+                    "/nxskills admin grant <player> <1-50> : grant bonus points (OP)",
+                    "/nxskills admin reset <player> : reset a player's skills (OP)",
+                    "/nxskills admin reload : reload config.toml (OP)",
                 ],
             };
             for line in admin_lines {
@@ -2629,8 +2633,8 @@ impl Plugin for NxSkillsPlugin {
         })?;
 
         let names = vec![
-            "sk".to_string(),
             "nxskills".to_string(),
+            "sk".to_string(),
             "skills".to_string(),
             "skill".to_string(),
             "skilltree".to_string(),

@@ -4,24 +4,24 @@
 
 Plugin pohon skill survival untuk Pumpkin `0.3.0+`, dibuat oleh **JustSEMI**. Wajib menggunakan **`NXCore`**.
 
-- Versi: `v0.5.1` (build `9`) | Lisensi: MIT | Target: `wasm32-wasip3`
+- Versi: `v0.5.1` (build `10`) | Lisensi: MIT | Target: `wasm32-wasip3`
 - Izin: `nxskills:use` (default allow), `nxskills:admin` (OP level 2)
 - Fitur: 8 cabang x 10 node (total 80 node, 1 halaman per cabang, maks 800 poin), progress bar di atas hotbar, Vein Miner dan Tree Feller saat jongkok (batas peluang default 50%), Lifesteal, leaderboard, serta proteksi anti-exploit.
 
 ## Perintah
 
-Alias: `/sk`, `/nxskills`, `/skills`, `/skill`, `/skilltree`
+Alias: `/nxskills`, `/sk`, `/skills`, `/skill`, `/skilltree`
 
-- `/sk [cabang]`: membuka hub cabang atau langsung ke cabang tertentu (nama EN/ID)
-- `/sk bar`: menyalakan atau mematikan progress bar di atas hotbar
-- `/sk vein` / `/sk feller`: menyalakan atau mematikan Vein Miner atau Tree Feller
-- `/sk top`: menampilkan 10 pemain teratas
-- `/sk info`: menampilkan progres level dan bonus aktif
-- `/sk reset [cabang|all]`: mengembalikan poin skill (mengikuti cooldown reset)
-- `/sk version` (`/sk ver`) / `/sk help`: menampilkan versi atau bantuan
-- `/sk admin grant <player> <1-50>`: menambah poin bonus (OP atau konsol)
-- `/sk admin addxp <player> <1-50000> [cabang]`: menambah XP (OP atau konsol)
-- `/sk admin reset <player>` / `/sk admin reload`: reset pemain atau muat ulang config
+- `/nxskills [cabang]`: membuka hub cabang atau langsung ke cabang tertentu (nama EN/ID)
+- `/nxskills bar`: menyalakan atau mematikan progress bar di atas hotbar
+- `/nxskills vein` / `/nxskills feller`: menyalakan atau mematikan Vein Miner atau Tree Feller
+- `/nxskills top`: menampilkan 10 pemain teratas
+- `/nxskills info`: menampilkan progres level dan bonus aktif
+- `/nxskills reset [cabang|all]`: mengembalikan poin skill (mengikuti cooldown reset)
+- `/nxskills version` (`/nxskills ver`) / `/nxskills help`: menampilkan versi atau bantuan
+- `/nxskills admin grant <player> <1-50>`: menambah poin bonus (OP atau konsol)
+- `/nxskills admin addxp <player> <1-50000> [cabang]`: menambah XP (OP atau konsol)
+- `/nxskills admin reset <player>` / `/nxskills admin reload`: reset pemain atau muat ulang config
 
 ## Config
 

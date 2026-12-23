@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1 (build 10) - 2026-12-24
+- Made `/nxskills` the primary command (`["nxskills", "sk", "skills", "skill", "skilltree"]`) to follow standard `/pluginname help` command patterns (Pumpkin Market Guideline 4.2.1), keeping all short aliases.
+- Updated `/nxskills help` and unknown-command hint to display `/nxskills` commands and list aliases.
+- Kept package version at `0.5.1` and tracked this update as `build 10`.
+
 ## 0.5.1 (build 9) - 2026-12-23
 - Fixed back-to-back food eating skipping XP on every second item (1 and 3 rewarded, 2 dropped) when the next `PlayerItemConsumeEvent` arrived before the previous poll cleared.
 - Added follow-up tracking (`apply_consume_event` + `AwardAndRearm`) and tightened polling (`1` tick first check, `2` tick interval, `24` polls / `47` ticks) so spam right-click without item loss still awards `0` XP while consecutive real consumes each award `1`.
