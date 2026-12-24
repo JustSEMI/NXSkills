@@ -11,8 +11,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pumpkin_plugin_api::{
-    Context, EventHandler, EventPriority, EventRef, Inventory, ItemStack, ItemStackExt, Plugin,
-    PluginMetadata, Result, Screen, Server, TextComponent,
+    Context, EntityType, EventHandler, EventPriority, EventRef, Inventory, ItemStack, ItemStackExt,
+    Plugin, PluginMetadata, Result, Screen, Server, TextComponent,
     command::{
         Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, ConsumedArgs,
         StringType,
@@ -21,9 +21,9 @@ use pumpkin_plugin_api::{
     common::{BlockPos, GameMode, RgbColor},
     events::{
         BlockBreakEvent, BlockPlaceEvent, EntityDamageByEntityEvent, EntityDeathEvent,
-        InventoryClickEvent, InventoryCloseEvent, PlayerExpChangeEvent, PlayerFishEvent,
-        PlayerHarvestBlockEvent, PlayerItemConsumeEvent, PlayerDropItemEvent, PlayerJoinEvent, PlayerLeaveEvent,
-        PlayerRespawnEvent,
+        InventoryClickEvent, InventoryCloseEvent, PlayerDropItemEvent, PlayerExpChangeEvent,
+        PlayerFishEvent, PlayerHarvestBlockEvent, PlayerItemConsumeEvent, PlayerItemHeldEvent,
+        PlayerJoinEvent, PlayerLeaveEvent, PlayerRespawnEvent, PlayerSwapHandsEvent,
     },
     host::{
         command::Number,
@@ -55,7 +55,8 @@ use crate::skills::{
     reset_cooldown_remaining, should_proc_bonus_x10, skill_by_branch_page_slot, skill_def,
 };
 use crate::storage::{
-    active_bonus_summary, apply_attributes, load_player_skills, save_player_skills,
+    active_bonus_summary, apply_attributes, apply_axe_attributes, load_player_skills,
+    save_player_skills,
 };
 
 type UuidKey = (u64, u64);
@@ -63,10 +64,11 @@ type BlockKey = (String, i32, i32, i32);
 
 const PLUGIN_AUTHOR: &str = "JustSEMI";
 const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PLUGIN_BUILD: u32 = 10;
+pub const PLUGIN_BUILD: u32 = 11;
 const PERM_USE: &str = "nxskills:use";
 const PERM_ADMIN: &str = "nxskills:admin";
 const MAX_TRACKED_HITS: usize = 512;
+const HIT_TTL_SECS: u64 = 30;
 const MAX_PLACED_BLOCKS: usize = 4096;
 // Skip at most 1 refresh cycle during flashes so vanilla's ~60-tick fade never leaves a blank gap.
 const BAR_FLASH_SKIP_CYCLES: u8 = 1;
@@ -203,8 +205,8 @@ static BAR_TASK_ID: LazyLock<Mutex<Option<u32>>> = LazyLock::new(|| Mutex::new(N
 static BAR_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
 static DATA_DIR_WRITABLE: AtomicBool = AtomicBool::new(false);
 
-// Tracks entity_id -> last attacking player UUID because EntityDeathEvent carries no killer UUID.
-static RECENT_HITS: LazyLock<Mutex<HashMap<i32, Uuid>>> =
+// Tracks entity_id -> (last attacking player UUID, unix timestamp) because EntityDeathEvent carries no killer UUID.
+static RECENT_HITS: LazyLock<Mutex<HashMap<i32, (Uuid, u64)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 // FIFO cache blocks place-and-break XP farming without persisting every placed block to disk.
@@ -785,14 +787,14 @@ fn send_levelup_notification(
     }
 }
 
-async fn grant_xp(
+async fn grant_xp_loaded(
     server_ref: &Server,
     player: &Player,
     branch: Branch,
     base_xp: u64,
+    mut skills: PlayerSkills,
+    cfg: PluginConfig,
 ) -> (PlayerSkills, PluginConfig) {
-    let cfg = current_config();
-    let mut skills = load_player_skills(player, cfg.hotbar_bar_default).await;
     let xp_mult = cfg.combined_xp_percent(branch.command_name_en());
     let gained = skills.scaled_xp_with(branch, base_xp, xp_mult);
     let old_level = skills.level_with(cfg.max_level, cfg.base_xp_per_level, cfg.xp_step_per_level);
@@ -853,18 +855,131 @@ async fn grant_xp(
     (skills, cfg)
 }
 
+async fn grant_xp(
+    server_ref: &Server,
+    player: &Player,
+    branch: Branch,
+    base_xp: u64,
+) -> (PlayerSkills, PluginConfig) {
+    let cfg = current_config();
+    let skills = load_player_skills(player, cfg.hotbar_bar_default).await;
+    grant_xp_loaded(server_ref, player, branch, base_xp, skills, cfg).await
+}
+
+fn find_online_player_by_name(server: &Server, target_name: &str) -> Option<Player> {
+    server
+        .get_all_players()
+        .into_iter()
+        .find(|p| p.get_name().eq_ignore_ascii_case(target_name))
+}
+
+async fn is_axe_item(item: &ItemStack) -> bool {
+    if item.has_tag("minecraft:axes".to_string()).await {
+        return true;
+    }
+    normalize_item_key(&item.get_registry_key().await).ends_with("_axe")
+}
+
+async fn is_holding_axe(player: &Player) -> bool {
+    match player.get_inventory().get_main_hand() {
+        Some(item) => is_axe_item(&item).await,
+        None => false,
+    }
+}
+
+async fn is_pickaxe_for_block(player: &Player, block_name: &str) -> bool {
+    let Some(item) = player.get_inventory().get_main_hand() else {
+        return false;
+    };
+    let is_pickaxe = item.has_tag("minecraft:pickaxes".to_string()).await
+        || normalize_item_key(&item.get_registry_key().await).ends_with("_pickaxe");
+    if !is_pickaxe {
+        return false;
+    }
+    let qualified = if block_name.contains(':') {
+        block_name.to_string()
+    } else {
+        format!("minecraft:{block_name}")
+    };
+    item.is_correct_for_drops(qualified).await
+}
+
+async fn sync_player_attributes(player: &Player, skills: &PlayerSkills) {
+    apply_attributes(player, skills);
+    apply_axe_attributes(player, skills, is_holding_axe(player).await);
+}
+
+fn is_hostile_mob(entity_type: EntityType) -> bool {
+    matches!(
+        entity_type,
+        EntityType::Blaze
+            | EntityType::Bogged
+            | EntityType::Breeze
+            | EntityType::CaveSpider
+            | EntityType::Creaking
+            | EntityType::Creeper
+            | EntityType::Drowned
+            | EntityType::ElderGuardian
+            | EntityType::EnderDragon
+            | EntityType::Enderman
+            | EntityType::Endermite
+            | EntityType::Evoker
+            | EntityType::Frostbite
+            | EntityType::Ghast
+            | EntityType::Giant
+            | EntityType::Guardian
+            | EntityType::Hoglin
+            | EntityType::Husk
+            | EntityType::Illusioner
+            | EntityType::MagmaCube
+            | EntityType::Parched
+            | EntityType::Phantom
+            | EntityType::Piglin
+            | EntityType::PiglinBrute
+            | EntityType::Pillager
+            | EntityType::Ravager
+            | EntityType::Shulker
+            | EntityType::Silverfish
+            | EntityType::Skeleton
+            | EntityType::Slime
+            | EntityType::Spider
+            | EntityType::Stray
+            | EntityType::SulfurCube
+            | EntityType::Vex
+            | EntityType::Vindicator
+            | EntityType::Warden
+            | EntityType::Witch
+            | EntityType::Wither
+            | EntityType::WitherSkeleton
+            | EntityType::Zoglin
+            | EntityType::Zombie
+            | EntityType::ZombieVillager
+            | EntityType::ZombifiedPiglin
+    )
+}
+
 fn record_hit(entity_id: i32, attacker: Uuid) {
+    let now = now_unix_secs();
     let Ok(mut hits) = RECENT_HITS.lock() else {
         return;
     };
+    hits.retain(|_, (_, ts)| now.saturating_sub(*ts) <= HIT_TTL_SECS);
     if hits.len() >= MAX_TRACKED_HITS && !hits.contains_key(&entity_id) {
-        hits.clear();
+        if let Some(oldest_id) = hits
+            .iter()
+            .min_by_key(|(_, (_, ts))| *ts)
+            .map(|(&id, _)| id)
+        {
+            hits.remove(&oldest_id);
+        }
     }
-    hits.insert(entity_id, attacker);
+    hits.insert(entity_id, (attacker, now));
 }
 
 fn take_hit(entity_id: i32) -> Option<Uuid> {
-    RECENT_HITS.lock().ok()?.remove(&entity_id)
+    let now = now_unix_secs();
+    let (attacker, ts) = RECENT_HITS.lock().ok()?.remove(&entity_id)?;
+    (now.saturating_sub(ts) <= HIT_TTL_SECS).then_some(attacker)
 }
 
 fn collect_vein_positions(
@@ -1040,7 +1155,7 @@ impl CommandHandler for SkillsOpenCmd {
             0
         };
         let skills = load_player_skills(&player, cfg.hotbar_bar_default).await;
-        apply_attributes(&player, &skills);
+        sync_player_attributes(&player, &skills).await;
         update_bar_cache(&player, &skills, &cfg, self.branch_override, 0);
         open_menu(&player, &skills, &cfg, self.branch_override, page, false).await;
         Ok(1)
@@ -1134,15 +1249,17 @@ impl CommandHandler for SkillsHelpCmd {
         for line in entries {
             sender.send_message(rgb_text(line, COLOR_CREAM));
         }
-        if sender.has_permission(PERM_ADMIN.to_string()).await {
+        if sender.is_console() || sender.has_permission(PERM_ADMIN.to_string()).await {
             let admin_lines = match lang {
                 Lang::Id => [
                     "/nxskills admin grant <nama> <1-50> : tambah poin bonus (OP)",
+                    "/nxskills admin addxp <nama> <1-50000> [cabang] : tambah XP (OP)",
                     "/nxskills admin reset <nama> : reset skill pemain (OP)",
                     "/nxskills admin reload : muat ulang config.toml (OP)",
                 ],
                 Lang::En => [
                     "/nxskills admin grant <player> <1-50> : grant bonus points (OP)",
+                    "/nxskills admin addxp <player> <1-50000> [branch] : grant XP (OP)",
                     "/nxskills admin reset <player> : reset a player's skills (OP)",
                     "/nxskills admin reload : reload config.toml (OP)",
                 ],
@@ -1447,7 +1564,7 @@ impl CommandHandler for SkillsResetCmd {
         }
         skills.last_reset_epoch = now;
         save_player_skills(&player, &skills).await;
-        apply_attributes(&player, &skills);
+        sync_player_attributes(&player, &skills).await;
         sync_leaderboard_entry(&player, &skills, &cfg, true);
         update_bar_cache(&player, &skills, &cfg, branch_opt, 0);
         player.play_sound(Sound::BlockAnvilUse, SoundCategory::Ui, 0.7, 1.0);
@@ -1515,7 +1632,7 @@ impl CommandHandler for SkillsAdminGrantCmd {
                 )));
             }
         };
-        let Some(target) = server.get_player_by_name(&target_name) else {
+        let Some(target) = find_online_player_by_name(&server, &target_name) else {
             return Err(CommandError::CommandFailed(rgb_text(
                 &match lang {
                     Lang::Id => format!("Pemain {target_name} tidak sedang online."),
@@ -1613,7 +1730,7 @@ impl CommandHandler for SkillsAdminAddXpCmd {
         } else {
             Branch::Survival
         };
-        let Some(target) = server.get_player_by_name(&target_name) else {
+        let Some(target) = find_online_player_by_name(&server, &target_name) else {
             return Err(CommandError::CommandFailed(rgb_text(
                 &match lang {
                     Lang::Id => format!("Pemain {target_name} tidak sedang online."),
@@ -1658,7 +1775,7 @@ impl CommandHandler for SkillsAdminResetCmd {
                 )));
             }
         };
-        let Some(target) = server.get_player_by_name(&target_name) else {
+        let Some(target) = find_online_player_by_name(&server, &target_name) else {
             return Err(CommandError::CommandFailed(rgb_text(
                 &match lang {
                     Lang::Id => format!("Pemain {target_name} tidak sedang online."),
@@ -1672,7 +1789,7 @@ impl CommandHandler for SkillsAdminResetCmd {
         let mut skills = load_player_skills(&target, cfg.hotbar_bar_default).await;
         let refunded = skills.reset_ranks();
         save_player_skills(&target, &skills).await;
-        apply_attributes(&target, &skills);
+        sync_player_attributes(&target, &skills).await;
         sync_leaderboard_entry(&target, &skills, &cfg, true);
         update_bar_cache(&target, &skills, &cfg, None, 0);
         sender.send_message(rgb_text(
@@ -1761,7 +1878,7 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
         let Ok(ev) = event.get() else { return };
         let cfg = current_config();
         let skills = load_player_skills(&ev.player, cfg.hotbar_bar_default).await;
-        apply_attributes(&ev.player, &skills);
+        sync_player_attributes(&ev.player, &skills).await;
         sync_leaderboard_entry(&ev.player, &skills, &cfg, true);
         update_bar_cache(&ev.player, &skills, &cfg, None, 0);
         if !skills.show_bar {
@@ -1788,7 +1905,7 @@ impl EventHandler<PlayerRespawnEvent> for RespawnHandler {
         clear_pending_consume(&uuid_key(ev.player.get_id()));
         let cfg = current_config();
         let skills = load_player_skills(&ev.player, cfg.hotbar_bar_default).await;
-        apply_attributes(&ev.player, &skills);
+        sync_player_attributes(&ev.player, &skills).await;
         update_bar_cache(&ev.player, &skills, &cfg, None, 0);
         if !skills.show_bar {
             ev.player.send_system_message(
@@ -1825,6 +1942,49 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
     }
 }
 
+struct ItemHeldHandler;
+
+impl EventHandler<PlayerItemHeldEvent> for ItemHeldHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerItemHeldEvent>) {
+        let Ok(ev) = event.get() else { return };
+        if ev.cancelled {
+            return;
+        }
+        let cfg = current_config();
+        let skills = load_player_skills(&ev.player, cfg.hotbar_bar_default).await;
+        let is_axe = match ev
+            .player
+            .get_inventory()
+            .as_inventory()
+            .get_item(u32::from(ev.new_slot))
+        {
+            Some(item) => is_axe_item(&item).await,
+            None => false,
+        };
+        apply_axe_attributes(&ev.player, &skills, is_axe);
+    }
+}
+
+struct SwapHandsHandler;
+
+impl EventHandler<PlayerSwapHandsEvent> for SwapHandsHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerSwapHandsEvent>) {
+        let Ok(ev) = event.get() else { return };
+        if ev.cancelled {
+            return;
+        }
+        let player_id = ev.player.get_id();
+        scheduler::schedule_delayed_task(1, move |server_ref| async move {
+            let Some(player) = server_ref.get_player_by_uuid(player_id) else {
+                return;
+            };
+            let cfg = current_config();
+            let skills = load_player_skills(&player, cfg.hotbar_bar_default).await;
+            apply_axe_attributes(&player, &skills, is_holding_axe(&player).await);
+        });
+    }
+}
+
 struct InventoryCloseHandler;
 
 impl EventHandler<InventoryCloseEvent> for InventoryCloseHandler {
@@ -1834,6 +1994,9 @@ impl EventHandler<InventoryCloseEvent> for InventoryCloseHandler {
         if let Ok(mut menus) = OPEN_MENUS.lock() {
             menus.remove(&key);
         }
+        let cfg = current_config();
+        let skills = load_player_skills(&ev.player, cfg.hotbar_bar_default).await;
+        apply_axe_attributes(&ev.player, &skills, is_holding_axe(&ev.player).await);
     }
 }
 
@@ -1959,7 +2122,7 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
             let refunded = skills.reset_ranks();
             skills.last_reset_epoch = now;
             save_player_skills(&player, &skills).await;
-            apply_attributes(&player, &skills);
+            sync_player_attributes(&player, &skills).await;
             sync_leaderboard_entry(&player, &skills, &cfg, true);
             mark_flash(
                 &player,
@@ -2059,7 +2222,7 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
         ) {
             Ok(new_rank) => {
                 save_player_skills(&player, &skills).await;
-                apply_attributes(&player, &skills);
+                sync_player_attributes(&player, &skills).await;
                 sync_leaderboard_entry(&player, &skills, &cfg, true);
                 let pitch = 0.95 + (new_rank as f32 * 0.05);
                 player.play_sound(
@@ -2236,6 +2399,7 @@ impl EventHandler<BlockBreakEvent> for BlockBreakHandler {
                         .vein_miner_limit_with(cfg.vein_miner_base_limit, cfg.vein_miner_max_bonus);
                     let chance = pre_totals.vein_miner_chance_x10(cfg.vein_miner_max_chance_percent);
                     if limit > 0
+                        && is_pickaxe_for_block(&player, &ev.block).await
                         && should_proc_bonus_x10(x + 19, y - 11, z + 5, pre_skills.xp, chance)
                     {
                         let vein = collect_vein_positions(
@@ -2254,6 +2418,7 @@ impl EventHandler<BlockBreakEvent> for BlockBreakHandler {
                     let chance =
                         pre_totals.tree_feller_chance_x10(cfg.tree_feller_max_chance_percent);
                     if limit > 0
+                        && is_holding_axe(&player).await
                         && should_proc_bonus_x10(x - 17, y + 7, z - 13, pre_skills.xp, chance)
                     {
                         let tree = collect_tree_positions(
@@ -2271,7 +2436,8 @@ impl EventHandler<BlockBreakEvent> for BlockBreakHandler {
         }
 
         let total_base_xp = base_xp.saturating_mul(broken_positions.len() as u64);
-        let (skills, _) = grant_xp(&server_ref, &player, branch, total_base_xp).await;
+        let (skills, _) =
+            grant_xp_loaded(&server_ref, &player, branch, total_base_xp, pre_skills, cfg).await;
         let totals = skills.compute_totals();
 
         match kind {
@@ -2517,20 +2683,32 @@ impl EventHandler<EntityDamageByEntityEvent> for DamageHandler {
         };
 
         let Some(player) = attacker else { return };
-        record_hit(ev.entity_id, player.get_id());
-
-        let skills = load_player_skills(&player, current_config().hotbar_bar_default).await;
-        let bonus_pct = skills.compute_totals().wounded_bonus_damage_pct();
-        if bonus_pct <= 0.0 {
-            return;
+        let target = ev.target_world.get_entity_by_id(ev.entity_id);
+        if target
+            .as_ref()
+            .is_some_and(|e| is_hostile_mob(e.get_type()))
+        {
+            record_hit(ev.entity_id, player.get_id());
         }
 
-        let world_ref = player.get_world();
-        if let Some(target) = world_ref.get_entity_by_id(ev.entity_id)
-            && let Some(living) = target.as_living()
+        let skills = load_player_skills(&player, current_config().hotbar_bar_default).await;
+        let totals = skills.compute_totals();
+        let holding_axe = is_holding_axe(&player).await;
+        apply_axe_attributes(&player, &skills, holding_axe);
+
+        let mut mult = 1.0f32;
+        if holding_axe && totals.axe_dmg_x10 > 0 {
+            mult += totals.axe_dmg_x10 as f32 / 1000.0;
+        }
+        let wounded_pct = totals.wounded_bonus_damage_pct();
+        if wounded_pct > 0.0
+            && let Some(living) = target.as_ref().and_then(|e| e.as_living())
             && living.get_health() < living.get_max_health()
         {
-            ev.damage *= 1.0 + bonus_pct;
+            mult += wounded_pct;
+        }
+        if mult > 1.0 {
+            ev.damage *= mult;
             let _ = event.set(ev);
         }
     }
@@ -2752,6 +2930,16 @@ impl Plugin for NxSkillsPlugin {
         );
         context.register_event_handler::<InventoryCloseEvent, _>(
             InventoryCloseHandler,
+            EventPriority::Normal,
+            false,
+        );
+        context.register_event_handler::<PlayerItemHeldEvent, _>(
+            ItemHeldHandler,
+            EventPriority::Normal,
+            false,
+        );
+        context.register_event_handler::<PlayerSwapHandsEvent, _>(
+            SwapHandsHandler,
             EventPriority::Normal,
             false,
         );

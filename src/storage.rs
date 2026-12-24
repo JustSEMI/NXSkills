@@ -214,11 +214,6 @@ pub fn apply_attributes(player: &Player, skills: &PlayerSkills) {
         totals.attack_dmg_x10 as f64 / 1000.0,
     );
     mul_base_if(
-        Attribute::AttackDamage,
-        "skillstree:axe_damage",
-        totals.axe_dmg_x10 as f64 / 1000.0,
-    );
-    mul_base_if(
         Attribute::AttackSpeed,
         "skillstree:attack_speed",
         totals.attack_spd_x10 as f64 / 1000.0,
@@ -232,16 +227,6 @@ pub fn apply_attributes(player: &Player, skills: &PlayerSkills) {
         Attribute::KnockbackResistance,
         "skillstree:knockback_res",
         (totals.kb_res_x10 as f64 / 1000.0).min(1.0),
-    );
-    add_if(
-        Attribute::AttackKnockback,
-        "skillstree:axe_knockback",
-        totals.attack_kb_x100 as f64 / 100.0,
-    );
-    add_if(
-        Attribute::SweepingDamageRatio,
-        "skillstree:axe_sweeping",
-        (totals.sweeping_x10 as f64 / 1000.0).min(1.0),
     );
     add_if(
         Attribute::WaterMovementEfficiency,
@@ -290,6 +275,35 @@ pub fn apply_attributes(player: &Player, skills: &PlayerSkills) {
     }
 }
 
+/// Applies axe-specific knockback and sweeping modifiers only while an axe is equipped in the main hand.
+pub fn apply_axe_attributes(player: &Player, skills: &PlayerSkills, holding_axe: bool) {
+    let Some(living) = player.as_entity().as_living() else {
+        return;
+    };
+    living.remove_attribute_modifier(Attribute::AttackDamage, "skillstree:axe_damage");
+    living.remove_attribute_modifier(Attribute::AttackKnockback, "skillstree:axe_knockback");
+    living.remove_attribute_modifier(Attribute::SweepingDamageRatio, "skillstree:axe_sweeping");
+    if !holding_axe {
+        return;
+    }
+    let totals = skills.compute_totals();
+    if totals.attack_kb_x100 > 0 {
+        living.add_attribute_modifier(
+            Attribute::AttackKnockback,
+            &AttributeModifier::add("skillstree:axe_knockback", totals.attack_kb_x100 as f64 / 100.0),
+        );
+    }
+    if totals.sweeping_x10 > 0 {
+        living.add_attribute_modifier(
+            Attribute::SweepingDamageRatio,
+            &AttributeModifier::add(
+                "skillstree:axe_sweeping",
+                (totals.sweeping_x10 as f64 / 1000.0).min(1.0),
+            ),
+        );
+    }
+}
+
 pub fn active_bonus_summary(
     skills: &PlayerSkills,
     lang: Lang,
@@ -315,10 +329,11 @@ pub fn active_bonus_summary(
         (totals.break_speed_x10, "Kecepatan gali", "Break speed", "+"),
         (totals.underwater_mine_x10, "Gali bawah air", "Underwater mining", "+"),
         (totals.block_reach_x10, "Jangkauan blok", "Block reach", "+"),
-        (totals.attack_dmg_x10 + totals.axe_dmg_x10, "Damage serangan", "Attack damage", "+"),
+        (totals.attack_dmg_x10, "Damage serangan", "Attack damage", "+"),
+        (totals.axe_dmg_x10, "Damage kapak", "Axe damage", "+"),
         (totals.attack_spd_x10, "Kecepatan serang", "Attack speed", "+"),
         (totals.attack_reach_x10, "Jangkauan serang", "Attack reach", "+"),
-        (totals.sweeping_x10, "Damage sapuan", "Sweeping damage", "+"),
+        (totals.sweeping_x10, "Damage sapuan (kapak)", "Sweeping damage (axe)", "+"),
         (totals.kb_res_x10, "Tahan knockback", "Knockback resistance", "+"),
         (totals.wounded_dmg_x10, "Damage mob terluka", "Wounded mob damage", "+"),
         (totals.extra_ore_x10, "Drop ore ekstra", "Bonus ore drop", ""),
@@ -349,7 +364,7 @@ pub fn active_bonus_summary(
         (totals.mining_eff_x100, "Efisiensi alat", "Tool efficiency"),
         (totals.oxygen_x100, "Oksigen", "Oxygen"),
         (totals.luck_x100, "Luck", "Luck"),
-        (totals.attack_kb_x100, "Knockback", "Knockback"),
+        (totals.attack_kb_x100, "Knockback (kapak)", "Knockback (axe)"),
         (totals.step_height_x100, "Tinggi langkah", "Step height"),
         (totals.safe_fall_x100, "Jarak aman jatuh", "Safe fall distance"),
         (totals.armor_x100, "Armor", "Armor"),

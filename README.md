@@ -4,7 +4,7 @@ English | [Bahasa Indonesia](README.id.md)
 
 Survival skill tree plugin for Pumpkin `0.3.0+`, by **JustSEMI**. Requires **`NXCore`**.
 
-- Version: `v0.5.1` (build `10`) | License: MIT | Target: `wasm32-wasip3`
+- Version: `v0.5.1` (build `11`) | License: MIT | Target: `wasm32-wasip3`
 - Permissions: `nxskills:use` (allow), `nxskills:admin` (OP level 2)
 - Features: 8 branches x 10 nodes (80 total, 1 page per branch, 800 points max), hotbar progress bar, crouch Vein Miner and Tree Feller (50% default max chance), Lifesteal, leaderboard, and anti-exploit checks.
 

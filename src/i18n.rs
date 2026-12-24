@@ -1,6 +1,7 @@
 use crate::config::Lang;
 use crate::skills::{Branch, SkillDef};
 
+/// Note: parameter order in NXSkills is `(lang, id, en)`.
 pub const fn tr<'a>(lang: Lang, id: &'a str, en: &'a str) -> &'a str {
     match lang {
         Lang::Id => id,

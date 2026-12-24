@@ -42,9 +42,6 @@ jobs:
             TAG="v${VERSION}-build.${BUILD}"
           fi
           IS_PRE=false
-          if [[ "${VERSION}" == 0.* ]]; then
-            IS_PRE=true
-          fi
           mkdir -p dist
           cp target/wasm32-wasip3/release/nxskills.wasm dist/nxskills.wasm
           (cd dist && sha256sum nxskills.wasm > nxskills.wasm.sha256)
@@ -61,6 +58,7 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: ${{ steps.meta.outputs.name }}
           prerelease: ${{ steps.meta.outputs.prerelease }}
+          make_latest: "true"
           body: |
             Automated WASM build for Pumpkin `0.3.0+`. Requires `nxcore.wasm`.
 

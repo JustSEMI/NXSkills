@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1 (build 11) - 2026-12-24
+- Fixed axe bonuses (`axe_damage`, `axe_knockback`, `axe_sweeping`) applying globally across all weapons; modifiers are now synced only while holding an axe (and legacy permanent modifiers are cleared). Split `Attack damage` and `Axe damage` in `/sk info`.
+- Restricted Combat `KillMob` XP and `HealOnKill` hit tracking to hostile mobs only (including 26.4 mobs) with a 30-second TTL and oldest-entry eviction instead of clearing the full hit map.
+- Added tool validation for Vein Miner (pickaxe with `is_correct_for_drops`) and Tree Feller (axe), reused loaded player skills in `BlockBreakHandler`, made admin player lookups case-insensitive, listed `/nxskills admin addxp` in OP help, and marked automated GitHub releases as full releases (`prerelease: false`, `make_latest: true`).
+
 ## 0.5.1 (build 10) - 2026-12-24
 - Made `/nxskills` the primary command (`["nxskills", "sk", "skills", "skill", "skilltree"]`) to follow standard `/pluginname help` command patterns (Pumpkin Market Guideline 4.2.1), keeping all short aliases.
 - Updated `/nxskills help` and unknown-command hint to display `/nxskills` commands and list aliases.
