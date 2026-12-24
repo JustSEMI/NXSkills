@@ -4,7 +4,7 @@ English | [Bahasa Indonesia](README.id.md)
 
 Survival skill tree plugin for Pumpkin `0.3.0+`, by **JustSEMI**. Requires **`NXCore`**.
 
-- Version: `v0.5.1` (build `11`) | License: MIT | Target: `wasm32-wasip3`
+- License: MIT | Target: `wasm32-wasip3`
 - Permissions: `nxskills:use` (allow), `nxskills:admin` (OP level 2)
 - Features: 8 branches x 10 nodes (80 total, 1 page per branch, 800 points max), hotbar progress bar, crouch Vein Miner and Tree Feller (50% default max chance), Lifesteal, leaderboard, and anti-exploit checks.
 
@@ -25,12 +25,12 @@ Aliases: `/nxskills`, `/sk`, `/skills`, `/skill`, `/skilltree`
 
 ## Config
 
-Generated at `plugins/data/nxskills/config.toml` (`config_version = 3`). Defaults to `lang = "en"` (set `"id"` for Indonesian). Tune XP multipliers, base XP values, Vein Miner/Tree Feller caps, Creative toggle, and level-up notifications, then run `/sk admin reload`.
+Generated at `plugins/data/nxskills/config.toml`. Defaults to `lang = "en"` (set `"id"` for Indonesian). Tune XP multipliers, base XP values, Vein Miner/Tree Feller caps, Creative toggle, and level-up notifications, then run `/sk admin reload`.
 
 ## Install
 
 ```sh
-cargo build --release
+cargo build --release --target wasm32-wasip3
 ```
 
 Copy `nxskills.wasm` and `nxcore.wasm` into `<server>/plugins/`, then restart Pumpkin. Existing `skillstree` player data migrates automatically on read.
