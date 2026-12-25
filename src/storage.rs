@@ -7,12 +7,13 @@ use pumpkin_plugin_api::{
 use crate::config::Lang;
 use crate::i18n::tr;
 use crate::skills::{
-    LEGACY_V03_KEYS, PlayerSkills, format_pct_x10, skill_idx_by_key,
+    LEGACY_V03_KEYS, PlayerSkills, StatTotals, XP_FRAC_SCALE, format_pct_x10, skill_idx_by_key,
 };
 
 const NAMESPACE: &str = "nxskills";
 const LEGACY_NAMESPACE: &str = "skillstree";
 const KEY_XP: &str = "xp";
+const KEY_XP_FRAC: &str = "xp_frac";
 const KEY_BONUS_POINTS: &str = "bonus_points";
 const KEY_SHOW_BAR: &str = "show_bar";
 const KEY_VEIN_ENABLED: &str = "vein_enabled";
@@ -55,27 +56,35 @@ const MANAGED_ATTRS: &[(Attribute, &str)] = &[
     (Attribute::OxygenBonus, "skillstree:fish_oxygen"),
 ];
 
-pub async fn load_player_skills(player: &Player, default_show_bar: bool) -> PlayerSkills {
+/// Loads player skills and returns `(skills, needs_save)` when migrating legacy data.
+pub async fn load_player_skills(player: &Player, default_show_bar: bool) -> (PlayerSkills, bool) {
     let mut skills = PlayerSkills {
         show_bar: default_show_bar,
         ..PlayerSkills::default()
     };
 
-    // One-time fallback to legacy `skillstree` namespace so existing saves survive rename.
-    let ns = if player.get_long(NAMESPACE, KEY_XP).await.is_some()
-        || player.get_string(NAMESPACE, KEY_RANKS_PACKED).await.is_some()
-    {
-        NAMESPACE
-    } else if player.get_long(LEGACY_NAMESPACE, KEY_XP).await.is_some()
-        || player.get_string(LEGACY_NAMESPACE, KEY_RANKS_PACKED).await.is_some()
-    {
-        LEGACY_NAMESPACE
+    let mut xp_opt = player.get_long(NAMESPACE, KEY_XP).await;
+    let mut packed_opt = player.get_string(NAMESPACE, KEY_RANKS_PACKED).await;
+    let (ns, mut needs_save) = if xp_opt.is_some() || packed_opt.is_some() {
+        (NAMESPACE, false)
     } else {
-        NAMESPACE
+        let legacy_xp = player.get_long(LEGACY_NAMESPACE, KEY_XP).await;
+        let legacy_packed = player.get_string(LEGACY_NAMESPACE, KEY_RANKS_PACKED).await;
+        if legacy_xp.is_some() || legacy_packed.is_some() {
+            xp_opt = legacy_xp;
+            packed_opt = legacy_packed;
+            (LEGACY_NAMESPACE, true)
+        } else {
+            // New player with no stored data skips the 105-key legacy migration scan.
+            return (skills, false);
+        }
     };
 
-    if let Some(xp) = player.get_long(ns, KEY_XP).await {
+    if let Some(xp) = xp_opt {
         skills.xp = xp.max(0) as u64;
+    }
+    if let Some(frac) = player.get_int(ns, KEY_XP_FRAC).await {
+        skills.xp_frac = (frac.max(0) as u32).min(XP_FRAC_SCALE - 1);
     }
     if let Some(bonus) = player.get_int(ns, KEY_BONUS_POINTS).await {
         skills.bonus_points = bonus.max(0) as u32;
@@ -93,13 +102,12 @@ pub async fn load_player_skills(player: &Player, default_show_bar: bool) -> Play
         skills.last_reset_epoch = last_reset.max(0) as u64;
     }
 
-    // Fast path: 1 string read for all 80 nodes.
-    if let Some(packed) = player.get_string(ns, KEY_RANKS_PACKED).await {
+    if let Some(packed) = packed_opt {
         skills.unpack_ranks(&packed);
-        return skills;
+        return (skills, needs_save);
     }
 
-    // One-time fallback migration for saves written before v0.4.0.
+    // One-time fallback migration for pre-v0.4.0 saves that lack `ranks_v2`.
     for key in LEGACY_V03_KEYS {
         if let (Some(idx), Some(rank)) = (
             skill_idx_by_key(key),
@@ -109,12 +117,20 @@ pub async fn load_player_skills(player: &Player, default_show_bar: bool) -> Play
             skills.set_rank(idx, rank as u32);
         }
     }
-    skills
+    needs_save = true;
+    (skills, needs_save)
 }
 
 pub async fn save_player_skills(player: &Player, skills: &PlayerSkills) {
     player
         .set_long(NAMESPACE, KEY_XP, skills.xp.min(i64::MAX as u64) as i64)
+        .await;
+    player
+        .set_int(
+            NAMESPACE,
+            KEY_XP_FRAC,
+            skills.xp_frac.min(XP_FRAC_SCALE - 1) as i32,
+        )
         .await;
     player
         .set_int(
@@ -145,7 +161,7 @@ pub async fn save_player_skills(player: &Player, skills: &PlayerSkills) {
 }
 
 /// Applies all passive attribute modifiers idempotently by clearing existing `skillstree:` IDs first.
-pub fn apply_attributes(player: &Player, skills: &PlayerSkills) {
+pub fn apply_attributes_totals(player: &Player, totals: &StatTotals) {
     let Some(living) = player.as_entity().as_living() else {
         return;
     };
@@ -153,8 +169,6 @@ pub fn apply_attributes(player: &Player, skills: &PlayerSkills) {
     for (attr, id) in MANAGED_ATTRS {
         living.remove_attribute_modifier(*attr, id);
     }
-
-    let totals = skills.compute_totals();
 
     let add_if = |attr: Attribute, id: &str, amount: f64| {
         if amount != 0.0 {
@@ -270,13 +284,13 @@ pub fn apply_attributes(player: &Player, skills: &PlayerSkills) {
     );
 
     let updated_max = living.get_max_health();
-    if living.get_health() > updated_max {
+    if updated_max.is_finite() && updated_max > 0.0 && living.get_health() > updated_max {
         living.set_health(updated_max);
     }
 }
 
 /// Applies axe-specific knockback and sweeping modifiers only while an axe is equipped in the main hand.
-pub fn apply_axe_attributes(player: &Player, skills: &PlayerSkills, holding_axe: bool) {
+pub fn apply_axe_attributes_totals(player: &Player, totals: &StatTotals, holding_axe: bool) {
     let Some(living) = player.as_entity().as_living() else {
         return;
     };
@@ -286,7 +300,6 @@ pub fn apply_axe_attributes(player: &Player, skills: &PlayerSkills, holding_axe:
     if !holding_axe {
         return;
     }
-    let totals = skills.compute_totals();
     if totals.attack_kb_x100 > 0 {
         living.add_attribute_modifier(
             Attribute::AttackKnockback,
@@ -304,8 +317,9 @@ pub fn apply_axe_attributes(player: &Player, skills: &PlayerSkills, holding_axe:
     }
 }
 
-pub fn active_bonus_summary(
+pub fn active_bonus_summary_totals(
     skills: &PlayerSkills,
+    totals: &StatTotals,
     lang: Lang,
     vein_base: usize,
     vein_max_bonus: usize,
@@ -317,7 +331,6 @@ pub fn active_bonus_summary(
     let mut lines = Vec::new();
     let cream = RgbColor { r: 0xD9, g: 0xD2, b: 0xC5 };
     let muted = RgbColor { r: 0xA6, g: 0x9E, b: 0x92 };
-    let totals = skills.compute_totals();
 
     let push_if = |out: &mut Vec<TextComponent>, active: bool, text: String| {
         if active {

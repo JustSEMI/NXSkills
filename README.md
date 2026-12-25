@@ -19,13 +19,13 @@ Aliases: `/nxskills`, `/sk`, `/skills`, `/skill`, `/skilltree`
 - `/nxskills info`: show progress and active bonuses
 - `/nxskills reset [branch|all]`: refund points (uses reset cooldown)
 - `/nxskills version` (`/nxskills ver`) / `/nxskills help`: show version or help
-- `/nxskills admin grant <player> <1-50>`: add bonus points (OP or console)
-- `/nxskills admin addxp <player> <1-50000> [branch]`: add XP (OP or console)
-- `/nxskills admin reset <player>` / `/nxskills admin reload`: reset a player or reload config
+- `/nxskills grant <player> <1-50>`: add bonus points (OP or console)
+- `/nxskills addxp <player> <1-50000> [branch]`: add XP (OP or console)
+- `/nxskills reset <player>` / `/nxskills reload`: reset a player or reload config
 
 ## Config
 
-Generated at `plugins/data/nxskills/config.toml`. Defaults to `lang = "en"` (set `"id"` for Indonesian). Tune XP multipliers, base XP values, Vein Miner/Tree Feller caps, Creative toggle, and level-up notifications, then run `/sk admin reload`.
+Generated at `plugins/data/nxskills/config.toml`. Defaults to `lang = "en"` (set `"id"` for Indonesian). Tune XP multipliers, base XP values, Vein Miner/Tree Feller caps, Creative toggle, and level-up notifications, then run `/sk reload`.
 
 ## Install
 

@@ -427,100 +427,143 @@ struct Registry {
     branch_ranges: [(usize, usize); 8],
 }
 
-fn format_effect_pair(
+fn format_effect_part(
+    kind: StatKind,
+    val: u32,
+    en: bool,
+    vein_max_pct: u32,
+    feller_max_pct: u32,
+) -> String {
+    let pct = format_pct_x10(val);
+    let f2 = format!("{:.2}", val as f32 / 100.0);
+    let f1 = format!("{:.1}", val as f32 / 10.0);
+    match (kind, en) {
+        (StatKind::BreakSpeedPct, false) => format!("+{pct} kecepatan gali"),
+        (StatKind::BreakSpeedPct, true) => format!("+{pct} break speed"),
+        (StatKind::MiningEff, false) => format!("+{f2} efisiensi alat"),
+        (StatKind::MiningEff, true) => format!("+{f2} tool efficiency"),
+        (StatKind::OxygenBonus, false) => format!("+{f2} oksigen"),
+        (StatKind::OxygenBonus, true) => format!("+{f2} oxygen"),
+        (StatKind::UnderwaterMinePct, false) => format!("+{pct} gali bawah air"),
+        (StatKind::UnderwaterMinePct, true) => format!("+{pct} underwater mining"),
+        (StatKind::BlockReachPct, false) => format!("+{pct} jangkauan blok"),
+        (StatKind::BlockReachPct, true) => format!("+{pct} block reach"),
+        (StatKind::Luck, _) => format!("+{f2} Luck"),
+        (StatKind::ExtraOrePct, false) => format!("+{pct} drop ore"),
+        (StatKind::ExtraOrePct, true) => format!("+{pct} bonus ore drop"),
+        (StatKind::ExtraDigPct, false) => format!("+{pct} drop gali"),
+        (StatKind::ExtraDigPct, true) => format!("+{pct} bonus dig drop"),
+        (StatKind::TerrainEffPct, false) => format!("+{pct} efisiensi medan"),
+        (StatKind::TerrainEffPct, true) => format!("+{pct} terrain efficiency"),
+        (StatKind::BuriedNuggetPct, false) => format!("+{pct} nugget"),
+        (StatKind::BuriedNuggetPct, true) => format!("+{pct} nugget chance"),
+        (StatKind::AttackDamagePct, false) => format!("+{pct} damage"),
+        (StatKind::AttackDamagePct, true) => format!("+{pct} attack damage"),
+        (StatKind::AttackSpeedPct, false) => format!("+{pct} kecepatan serang"),
+        (StatKind::AttackSpeedPct, true) => format!("+{pct} attack speed"),
+        (StatKind::AttackReachPct, false) => format!("+{pct} jangkauan serang"),
+        (StatKind::AttackReachPct, true) => format!("+{pct} attack reach"),
+        (StatKind::KnockbackResPct, false) => format!("+{pct} tahan knockback"),
+        (StatKind::KnockbackResPct, true) => format!("+{pct} knockback res."),
+        (StatKind::WoundedDmgPct, false) => format!("+{pct} dmg mob terluka"),
+        (StatKind::WoundedDmgPct, true) => format!("+{pct} wounded mob dmg"),
+        (StatKind::HealOnKill, false) => format!("+{f1} HP saat kill"),
+        (StatKind::HealOnKill, true) => format!("+{f1} HP on kill"),
+        (StatKind::AxeDamagePct, false) => format!("+{pct} damage kapak"),
+        (StatKind::AxeDamagePct, true) => format!("+{pct} axe damage"),
+        (StatKind::ExtraLogPct, false) => format!("+{pct} log ekstra"),
+        (StatKind::ExtraLogPct, true) => format!("+{pct} bonus log"),
+        (StatKind::ExtraApplePct, false) => format!("+{pct} apel dari daun"),
+        (StatKind::ExtraApplePct, true) => format!("+{pct} leaf apple"),
+        (StatKind::AttackKnockback, false) => format!("+{f2} knockback"),
+        (StatKind::AttackKnockback, true) => format!("+{f2} knockback"),
+        (StatKind::SweepingPct, false) => format!("+{pct} sapuan"),
+        (StatKind::SweepingPct, true) => format!("+{pct} sweeping dmg"),
+        (StatKind::ExtraCropPct, false) => format!("+{pct} panen ekstra"),
+        (StatKind::ExtraCropPct, true) => format!("+{pct} bonus crop"),
+        (StatKind::HarvestFoodPct, false) => format!("+{pct} +1 kenyang"),
+        (StatKind::HarvestFoodPct, true) => format!("+{pct} hunger chance"),
+        (StatKind::ExtraFishPct, false) => format!("+{pct} ikan ekstra"),
+        (StatKind::ExtraFishPct, true) => format!("+{pct} bonus fish"),
+        (StatKind::WaterMovePct, false) => format!("+{pct} gerak di air"),
+        (StatKind::WaterMovePct, true) => format!("+{pct} water movement"),
+        (StatKind::FishTreasurePct, false) => format!("+{pct} harta laut"),
+        (StatKind::FishTreasurePct, true) => format!("+{pct} sea treasure"),
+        (StatKind::MaxHealthPct, false) => format!("+{pct} maks nyawa"),
+        (StatKind::MaxHealthPct, true) => format!("+{pct} max health"),
+        (StatKind::WalkSpeedPct, false) => format!("+{pct} kecepatan jalan"),
+        (StatKind::WalkSpeedPct, true) => format!("+{pct} walk speed"),
+        (StatKind::StepHeight, false) => format!("+{f2} tinggi langkah"),
+        (StatKind::StepHeight, true) => format!("+{f2} step height"),
+        (StatKind::SneakSpeedPct, false) => format!("+{pct} kecepatan jongkok"),
+        (StatKind::SneakSpeedPct, true) => format!("+{pct} sneak speed"),
+        (StatKind::FallDamageRedPct, false) => format!("-{pct} damage jatuh"),
+        (StatKind::FallDamageRedPct, true) => format!("-{pct} fall damage"),
+        (StatKind::SafeFallDist, false) => format!("+{f2} jarak aman jatuh"),
+        (StatKind::SafeFallDist, true) => format!("+{f2} safe fall"),
+        (StatKind::Armor, _) => format!("+{f2} Armor"),
+        (StatKind::BranchXpPct(b), false) => format!("+{pct} XP {}", b.label()),
+        (StatKind::BranchXpPct(b), true) => format!("+{pct} {} XP", branch_en_name(b)),
+        (StatKind::AllXpPct, false) => format!("+{pct} semua XP"),
+        (StatKind::AllXpPct, true) => format!("+{pct} all XP"),
+        (StatKind::VeinChainBonus, false) => {
+            format!("+2.5% peluang Vein Miner (maks {vein_max_pct}%)")
+        }
+        (StatKind::VeinChainBonus, true) => {
+            format!("+2.5% Vein Miner chance (max {vein_max_pct}%)")
+        }
+        (StatKind::FellerChainBonus, false) => {
+            format!("+2.5% peluang Tebang Tuntas (maks {feller_max_pct}%)")
+        }
+        (StatKind::FellerChainBonus, true) => {
+            format!("+2.5% Tree Feller chance (max {feller_max_pct}%)")
+        }
+    }
+}
+
+fn format_effect_pair_with(
     primary: (StatKind, u32),
     secondary: Option<(StatKind, u32)>,
+    vein_max_pct: u32,
+    feller_max_pct: u32,
 ) -> (String, String) {
-    let part = |kind: StatKind, val: u32, en: bool| -> String {
-        let pct = format_pct_x10(val);
-        let f2 = format!("{:.2}", val as f32 / 100.0);
-        let f1 = format!("{:.1}", val as f32 / 10.0);
-        match (kind, en) {
-            (StatKind::BreakSpeedPct, false) => format!("+{pct} kecepatan gali"),
-            (StatKind::BreakSpeedPct, true) => format!("+{pct} break speed"),
-            (StatKind::MiningEff, false) => format!("+{f2} efisiensi alat"),
-            (StatKind::MiningEff, true) => format!("+{f2} tool efficiency"),
-            (StatKind::OxygenBonus, false) => format!("+{f2} oksigen"),
-            (StatKind::OxygenBonus, true) => format!("+{f2} oxygen"),
-            (StatKind::UnderwaterMinePct, false) => format!("+{pct} gali bawah air"),
-            (StatKind::UnderwaterMinePct, true) => format!("+{pct} underwater mining"),
-            (StatKind::BlockReachPct, false) => format!("+{pct} jangkauan blok"),
-            (StatKind::BlockReachPct, true) => format!("+{pct} block reach"),
-            (StatKind::Luck, _) => format!("+{f2} Luck"),
-            (StatKind::ExtraOrePct, false) => format!("+{pct} drop ore"),
-            (StatKind::ExtraOrePct, true) => format!("+{pct} bonus ore drop"),
-            (StatKind::ExtraDigPct, false) => format!("+{pct} drop gali"),
-            (StatKind::ExtraDigPct, true) => format!("+{pct} bonus dig drop"),
-            (StatKind::TerrainEffPct, false) => format!("+{pct} efisiensi medan"),
-            (StatKind::TerrainEffPct, true) => format!("+{pct} terrain efficiency"),
-            (StatKind::BuriedNuggetPct, false) => format!("+{pct} nugget"),
-            (StatKind::BuriedNuggetPct, true) => format!("+{pct} nugget chance"),
-            (StatKind::AttackDamagePct, false) => format!("+{pct} damage"),
-            (StatKind::AttackDamagePct, true) => format!("+{pct} attack damage"),
-            (StatKind::AttackSpeedPct, false) => format!("+{pct} kecepatan serang"),
-            (StatKind::AttackSpeedPct, true) => format!("+{pct} attack speed"),
-            (StatKind::AttackReachPct, false) => format!("+{pct} jangkauan serang"),
-            (StatKind::AttackReachPct, true) => format!("+{pct} attack reach"),
-            (StatKind::KnockbackResPct, false) => format!("+{pct} tahan knockback"),
-            (StatKind::KnockbackResPct, true) => format!("+{pct} knockback res."),
-            (StatKind::WoundedDmgPct, false) => format!("+{pct} dmg mob terluka"),
-            (StatKind::WoundedDmgPct, true) => format!("+{pct} wounded mob dmg"),
-            (StatKind::HealOnKill, false) => format!("+{f1} HP saat kill"),
-            (StatKind::HealOnKill, true) => format!("+{f1} HP on kill"),
-            (StatKind::AxeDamagePct, false) => format!("+{pct} damage kapak"),
-            (StatKind::AxeDamagePct, true) => format!("+{pct} axe damage"),
-            (StatKind::ExtraLogPct, false) => format!("+{pct} log ekstra"),
-            (StatKind::ExtraLogPct, true) => format!("+{pct} bonus log"),
-            (StatKind::ExtraApplePct, false) => format!("+{pct} apel dari daun"),
-            (StatKind::ExtraApplePct, true) => format!("+{pct} leaf apple"),
-            (StatKind::AttackKnockback, false) => format!("+{f2} knockback"),
-            (StatKind::AttackKnockback, true) => format!("+{f2} knockback"),
-            (StatKind::SweepingPct, false) => format!("+{pct} sapuan"),
-            (StatKind::SweepingPct, true) => format!("+{pct} sweeping dmg"),
-            (StatKind::ExtraCropPct, false) => format!("+{pct} panen ekstra"),
-            (StatKind::ExtraCropPct, true) => format!("+{pct} bonus crop"),
-            (StatKind::HarvestFoodPct, false) => format!("+{pct} +1 kenyang"),
-            (StatKind::HarvestFoodPct, true) => format!("+{pct} hunger chance"),
-            (StatKind::ExtraFishPct, false) => format!("+{pct} ikan ekstra"),
-            (StatKind::ExtraFishPct, true) => format!("+{pct} bonus fish"),
-            (StatKind::WaterMovePct, false) => format!("+{pct} gerak di air"),
-            (StatKind::WaterMovePct, true) => format!("+{pct} water movement"),
-            (StatKind::FishTreasurePct, false) => format!("+{pct} harta laut"),
-            (StatKind::FishTreasurePct, true) => format!("+{pct} sea treasure"),
-            (StatKind::MaxHealthPct, false) => format!("+{pct} maks nyawa"),
-            (StatKind::MaxHealthPct, true) => format!("+{pct} max health"),
-            (StatKind::WalkSpeedPct, false) => format!("+{pct} kecepatan jalan"),
-            (StatKind::WalkSpeedPct, true) => format!("+{pct} walk speed"),
-            (StatKind::StepHeight, false) => format!("+{f2} tinggi langkah"),
-            (StatKind::StepHeight, true) => format!("+{f2} step height"),
-            (StatKind::SneakSpeedPct, false) => format!("+{pct} kecepatan jongkok"),
-            (StatKind::SneakSpeedPct, true) => format!("+{pct} sneak speed"),
-            (StatKind::FallDamageRedPct, false) => format!("-{pct} damage jatuh"),
-            (StatKind::FallDamageRedPct, true) => format!("-{pct} fall damage"),
-            (StatKind::SafeFallDist, false) => format!("+{f2} jarak aman jatuh"),
-            (StatKind::SafeFallDist, true) => format!("+{f2} safe fall"),
-            (StatKind::Armor, _) => format!("+{f2} Armor"),
-            (StatKind::BranchXpPct(b), false) => format!("+{pct} XP {}", b.label()),
-            (StatKind::BranchXpPct(b), true) => format!("+{pct} {} XP", branch_en_name(b)),
-            (StatKind::AllXpPct, false) => format!("+{pct} semua XP"),
-            (StatKind::AllXpPct, true) => format!("+{pct} all XP"),
-            (StatKind::VeinChainBonus, false) => "+2.5% peluang Vein Miner (maks 50%)".to_string(),
-            (StatKind::VeinChainBonus, true) => "+2.5% Vein Miner chance (max 50%)".to_string(),
-            (StatKind::FellerChainBonus, false) => "+2.5% peluang Tebang Tuntas (maks 50%)".to_string(),
-            (StatKind::FellerChainBonus, true) => "+2.5% Tree Feller chance (max 50%)".to_string(),
-        }
-    };
-    let mut id = part(primary.0, primary.1, false);
-    let mut en = part(primary.0, primary.1, true);
+    let mut id = format_effect_part(primary.0, primary.1, false, vein_max_pct, feller_max_pct);
+    let mut en = format_effect_part(primary.0, primary.1, true, vein_max_pct, feller_max_pct);
     if let Some((sk, sv)) = secondary {
         id.push_str(", ");
-        id.push_str(&part(sk, sv, false));
+        id.push_str(&format_effect_part(sk, sv, false, vein_max_pct, feller_max_pct));
         en.push_str(", ");
-        en.push_str(&part(sk, sv, true));
+        en.push_str(&format_effect_part(sk, sv, true, vein_max_pct, feller_max_pct));
     }
     id.push_str(" / tingkat");
     en.push_str(" / rank");
     (id, en)
+}
+
+fn format_effect_pair(
+    primary: (StatKind, u32),
+    secondary: Option<(StatKind, u32)>,
+) -> (String, String) {
+    format_effect_pair_with(primary, secondary, 50, 50)
+}
+
+pub fn has_chain_stat(def: &SkillDef) -> bool {
+    matches!(def.primary.0, StatKind::VeinChainBonus | StatKind::FellerChainBonus)
+        || matches!(
+            def.secondary.map(|s| s.0),
+            Some(StatKind::VeinChainBonus | StatKind::FellerChainBonus)
+        )
+}
+
+pub fn format_skill_effect_with(
+    def: &SkillDef,
+    en: bool,
+    vein_max_pct: u32,
+    feller_max_pct: u32,
+) -> String {
+    let (id_str, en_str) =
+        format_effect_pair_with(def.primary, def.secondary, vein_max_pct, feller_max_pct);
+    if en { en_str } else { id_str }
 }
 
 fn branch_en_name(branch: Branch) -> &'static str {
@@ -1003,9 +1046,12 @@ pub enum NodeState {
     Maxed,
 }
 
+pub const XP_FRAC_SCALE: u32 = 100_000;
+
 #[derive(Debug, Clone)]
 pub struct PlayerSkills {
     pub xp: u64,
+    pub xp_frac: u32,
     pub bonus_points: u32,
     pub show_bar: bool,
     pub vein_enabled: bool,
@@ -1018,6 +1064,7 @@ impl Default for PlayerSkills {
     fn default() -> Self {
         Self {
             xp: 0,
+            xp_frac: 0,
             bonus_points: 0,
             show_bar: true,
             vein_enabled: true,
@@ -1154,6 +1201,11 @@ impl PlayerSkills {
         self.ranks.values().copied().sum()
     }
 
+    pub fn non_mastery_spent_points(&self) -> u32 {
+        self.spent_points()
+            .saturating_sub(self.branch_points(Branch::Mastery).0)
+    }
+
     pub fn max_possible_points(&self) -> u32 {
         all_skills().iter().map(|def| def.max_rank).sum()
     }
@@ -1200,7 +1252,12 @@ impl PlayerSkills {
             return false;
         };
         let min_spent = Self::effective_min_total_spent(def, mastery_p1, mastery_p2);
-        if min_spent > 0 && self.spent_points() < min_spent {
+        let qualifying = if def.branch == Branch::Mastery {
+            self.non_mastery_spent_points()
+        } else {
+            self.spent_points()
+        };
+        if min_spent > 0 && qualifying < min_spent {
             return false;
         }
         if def.requires.is_empty() {
@@ -1249,7 +1306,12 @@ impl PlayerSkills {
         }
         if !self.is_unlocked_with(idx, mastery_p1, mastery_p2) {
             let min_spent = Self::effective_min_total_spent(def, mastery_p1, mastery_p2);
-            if min_spent > 0 && self.spent_points() < min_spent {
+            let qualifying = if def.branch == Branch::Mastery {
+                self.non_mastery_spent_points()
+            } else {
+                self.spent_points()
+            };
+            if min_spent > 0 && qualifying < min_spent {
                 return Err(UpgradeError::MinTotalSpent(min_spent));
             }
             return Err(UpgradeError::Locked(idx));
@@ -1281,15 +1343,30 @@ impl PlayerSkills {
         self.try_upgrade_with_cfg(idx, starting_points, 1, max_level, base_xp, step_xp, 20, 50)
     }
 
+    #[cfg(test)]
     pub fn scaled_xp_with(&self, branch: Branch, base_xp: u64, global_mult_pct: u32) -> u64 {
         if base_xp == 0 {
             return 0;
         }
-        let bonus_x10 = u64::from(self.compute_totals().branch_xp_bonus_x10(branch));
-        let after_branch = base_xp.saturating_mul(1000 + bonus_x10).div_ceil(1000);
-        after_branch
-            .saturating_mul(u64::from(global_mult_pct))
-            .div_ceil(100)
+        let bonus_x10 = u128::from(self.compute_totals().branch_xp_bonus_x10(branch));
+        let num = u128::from(base_xp)
+            .saturating_mul(1000 + bonus_x10)
+            .saturating_mul(u128::from(global_mult_pct));
+        (num / u128::from(XP_FRAC_SCALE)).min(u128::from(u64::MAX)) as u64
+    }
+
+    pub fn scaled_xp_accum(&mut self, branch: Branch, base_xp: u64, global_mult_pct: u32) -> u64 {
+        if base_xp == 0 {
+            return 0;
+        }
+        let bonus_x10 = u128::from(self.compute_totals().branch_xp_bonus_x10(branch));
+        let scale = u128::from(XP_FRAC_SCALE);
+        let num = u128::from(base_xp)
+            .saturating_mul(1000 + bonus_x10)
+            .saturating_mul(u128::from(global_mult_pct))
+            .saturating_add(u128::from(self.xp_frac.min(XP_FRAC_SCALE - 1)));
+        self.xp_frac = (num % scale) as u32;
+        (num / scale).min(u128::from(u64::MAX)) as u64
     }
 
     pub fn add_xp_with(
@@ -1311,14 +1388,44 @@ impl PlayerSkills {
         refunded
     }
 
-    pub fn reset_branch(&mut self, branch: Branch) -> u32 {
-        let mut refunded = 0u32;
+    pub fn reset_branch_with_mastery(
+        &mut self,
+        branch: Branch,
+        mastery_p1: u32,
+        mastery_p2: u32,
+    ) -> (u32, u32) {
+        let mut branch_refunded = 0u32;
         for def in branch_skills(branch) {
             if let Some(rank) = self.ranks.remove(&def.idx) {
-                refunded = refunded.saturating_add(rank);
+                branch_refunded = branch_refunded.saturating_add(rank);
             }
         }
-        refunded
+        let mut mastery_refunded = 0u32;
+        if branch != Branch::Mastery {
+            let nm = self.non_mastery_spent_points();
+            if nm < mastery_p1 {
+                for def in branch_skills(Branch::Mastery) {
+                    if let Some(rank) = self.ranks.remove(&def.idx) {
+                        mastery_refunded = mastery_refunded.saturating_add(rank);
+                    }
+                }
+            } else if nm < mastery_p2 {
+                for def in branch_skills(Branch::Mastery) {
+                    if def.tier > 3
+                        && let Some(rank) = self.ranks.remove(&def.idx)
+                    {
+                        mastery_refunded = mastery_refunded.saturating_add(rank);
+                    }
+                }
+            }
+        }
+        (branch_refunded, mastery_refunded)
+    }
+
+    #[cfg(test)]
+    pub fn reset_branch(&mut self, branch: Branch) -> u32 {
+        let (b, m) = self.reset_branch_with_mastery(branch, 20, 50);
+        b.saturating_add(m)
     }
 }
 
@@ -1342,19 +1449,52 @@ pub const fn xp_for_next_level_cfg(level: u32, base_xp: u64, step_xp: u64) -> u6
     base_xp.saturating_add((level.saturating_sub(1) as u64).saturating_mul(step_xp))
 }
 
+fn cumulative_xp_for_steps(n: u128, base_xp: u128, step_xp: u128) -> u128 {
+    let base_term = n.saturating_mul(base_xp);
+    let tri = n.saturating_mul(n.saturating_sub(1)) / 2;
+    base_term.saturating_add(tri.saturating_mul(step_xp))
+}
+
 pub fn level_from_xp_cfg(total_xp: u64, max_level: u32, base_xp: u64, step_xp: u64) -> (u32, u64, u64) {
-    let mut level = 1u32;
-    let mut remaining = total_xp;
-    while level < max_level {
-        let needed = xp_for_next_level_cfg(level, base_xp, step_xp);
-        if remaining < needed {
-            return (level, remaining, needed);
-        }
-        remaining -= needed;
-        level += 1;
+    let max_lv = max_level.max(1);
+    let max_n = (max_lv - 1) as u128;
+    if max_n == 0 {
+        let cap = xp_for_next_level_cfg(1, base_xp, step_xp);
+        return (1, total_xp.min(cap), cap);
     }
-    let cap = xp_for_next_level_cfg(max_level, base_xp, step_xp);
-    (max_level, remaining.min(cap), cap)
+    let b = u128::from(base_xp);
+    let s = u128::from(step_xp);
+    let xp = u128::from(total_xp);
+    let max_cost = cumulative_xp_for_steps(max_n, b, s);
+    if xp >= max_cost {
+        let cap = xp_for_next_level_cfg(max_lv, base_xp, step_xp);
+        let rem = (xp - max_cost).min(u128::from(cap)) as u64;
+        return (max_lv, rem, cap);
+    }
+    let mut n = if s == 0 {
+        if b == 0 { max_n } else { (xp / b).min(max_n) }
+    } else {
+        let bf = base_xp as f64;
+        let sf = step_xp as f64;
+        let term = 2.0 * bf - sf;
+        let disc = (term * term + 8.0 * sf * (total_xp as f64)).max(0.0);
+        let est = ((-term + disc.sqrt()) / (2.0 * sf)).max(0.0);
+        if est.is_finite() {
+            (est as u128).min(max_n)
+        } else {
+            max_n
+        }
+    };
+    while n < max_n && cumulative_xp_for_steps(n + 1, b, s) <= xp {
+        n += 1;
+    }
+    while n > 0 && cumulative_xp_for_steps(n, b, s) > xp {
+        n -= 1;
+    }
+    let level = 1 + n as u32;
+    let remaining = (xp - cumulative_xp_for_steps(n, b, s)) as u64;
+    let needed = xp_for_next_level_cfg(level, base_xp, step_xp);
+    (level, remaining, needed)
 }
 
 pub const fn reset_cooldown_remaining(
@@ -1500,8 +1640,8 @@ pub fn is_crop_mature(block_key: &str, properties: &[(String, String)]) -> bool 
         return true;
     };
     let Some((_, value)) = properties.iter().find(|(k, _)| k == "age") else {
-        // Allow XP if the host already cleared the block state before reporting properties.
-        return true;
+        // Fail closed when age metadata is missing so immature crops cannot grant XP.
+        return false;
     };
     value.parse::<u32>().is_ok_and(|age| age >= required)
 }
@@ -1547,13 +1687,16 @@ pub fn should_proc_bonus_x10(seed_a: i32, seed_b: i32, seed_c: i32, xp: u64, cha
     (x % 1000) < u64::from(chance_x10)
 }
 
-pub fn pick_from<'a>(items: &[&'a str], seed_a: i32, seed_b: i32, xp: u64) -> &'a str {
+pub fn pick_from<'a>(items: &[&'a str], seed_a: i32, seed_b: i32, xp: u64) -> Option<&'a str> {
+    if items.is_empty() {
+        return None;
+    }
     let idx = (seed_a.unsigned_abs() as u64)
         .wrapping_mul(31)
         .wrapping_add(seed_b.unsigned_abs() as u64 * 17)
         .wrapping_add(xp) as usize
         % items.len();
-    items[idx]
+    Some(items[idx])
 }
 
 #[cfg(test)]
@@ -1654,13 +1797,56 @@ mod tests {
             skills.set_rank(s, 1);
         }
         assert_eq!(skills.scaled_xp_with(Branch::Digger, 200, 100), 201);
+        assert_eq!(skills.scaled_xp_with(Branch::Digger, 1, 100), 1);
+
+        let mut total = 0u64;
+        for _ in 0..200 {
+            total += skills.scaled_xp_accum(Branch::Digger, 1, 100);
+        }
+        assert_eq!(total, 201);
+        assert_eq!(skills.xp_frac, 0);
+
+        let mut half = PlayerSkills::default();
+        assert_eq!(half.scaled_xp_accum(Branch::Mining, 1, 50), 0);
+        assert_eq!(half.scaled_xp_accum(Branch::Mining, 1, 50), 1);
+        assert_eq!(half.xp_frac, 0);
+        assert_eq!(pick_from(&[], 1, 2, 3), None);
+
         assert_eq!(format_pct_x10(5), "0.5%");
         assert_eq!(format_pct_x10(20), "2%");
     }
 
     #[test]
+    fn closed_form_level_matches_linear_loop() {
+        let linear = |total_xp: u64, max_level: u32, base_xp: u64, step_xp: u64| {
+            let mut level = 1u32;
+            let mut remaining = total_xp;
+            while level < max_level {
+                let needed = xp_for_next_level_cfg(level, base_xp, step_xp);
+                if remaining < needed {
+                    return (level, remaining, needed);
+                }
+                remaining -= needed;
+                level += 1;
+            }
+            let cap = xp_for_next_level_cfg(max_level, base_xp, step_xp);
+            (max_level, remaining.min(cap), cap)
+        };
+        for &(max_lv, base, step) in &[(200, 35, 10), (500, 100, 0), (2000, 10, 100_000), (1, 35, 10)] {
+            for xp in [0u64, 1, 34, 35, 36, 79, 80, 1000, 50_000, 9_999_999, u64::MAX / 4] {
+                assert_eq!(
+                    level_from_xp_cfg(xp, max_lv, base, step),
+                    linear(xp, max_lv, base, step),
+                    "mismatch for max={max_lv} base={base} step={step} xp={xp}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn crop_maturity_and_branch_reset_work() {
         assert!(!is_crop_mature("minecraft:wheat", &[("age".into(), "3".into())]));
+        assert!(!is_crop_mature("minecraft:wheat", &[]));
         assert!(is_crop_mature("minecraft:wheat", &[("age".into(), "7".into())]));
         assert!(is_crop_mature("minecraft:melon", &[]));
 
@@ -1674,6 +1860,21 @@ mod tests {
         assert_eq!(skills.branch_points(Branch::Mining), (7, 100));
         assert_eq!(skills.reset_branch(Branch::Mining), 7);
         assert_eq!(skills.spent_points(), 0);
+
+        // Mastery gating uses non-Mastery spent points and refunds orphaned Mastery nodes on reset.
+        let t_gali = skill_idx_by_key("tangan_gali").unwrap();
+        let mata = skill_idx_by_key("mata_batu").unwrap();
+        let m0 = skill_idx_by_key("mastery_p1_n0").unwrap();
+        skills.set_rank(t_gali, 10);
+        skills.set_rank(mata, 10);
+        assert!(skills.is_unlocked_with(m0, 20, 50));
+        skills.set_rank(m0, 5);
+        assert_eq!(skills.non_mastery_spent_points(), 20);
+        let (b_ref, m_ref) = skills.reset_branch_with_mastery(Branch::Mining, 20, 50);
+        assert_eq!(b_ref, 20);
+        assert_eq!(m_ref, 5);
+        assert_eq!(skills.rank(m0), 0);
+
         assert_eq!(reset_cooldown_remaining(900, 1000, 300), 200);
         assert_eq!(Branch::from_command_name("mastery"), Some(Branch::Mastery));
     }

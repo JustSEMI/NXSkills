@@ -11,9 +11,10 @@ use crate::skills::{
     Branch, NodeState, PlayerSkills, SLOT_BACK_TO_HUB, SLOT_BRANCH_INFO, SLOT_CLOSE,
     SLOT_FELLER_TOGGLE, SLOT_HUB_HEADER, SLOT_JUMP_BACK, SLOT_JUMP_NEXT, SLOT_NEXT_PAGE,
     SLOT_POINTS, SLOT_PREV_PAGE, SLOT_PROFILE, SLOT_RESET, SLOT_VEIN_TOGGLE, SkillDef,
-    branch_page_skills, format_pct_x10, skill_def, skill_icon_for_rank,
+    branch_page_skills, format_pct_x10, format_skill_effect_with, has_chain_stat, skill_def,
+    skill_icon_for_rank,
 };
-use crate::storage::active_bonus_summary;
+use crate::storage::active_bonus_summary_totals;
 
 const ACCENT_READY: RgbColor = RgbColor { r: 0xF2, g: 0xC9, b: 0x4C };
 const TEXT_CREAM: RgbColor = RgbColor { r: 0xD9, g: 0xD2, b: 0xC5 };
@@ -32,6 +33,8 @@ fn plain_line(text: &str, color: RgbColor) -> TextComponent {
     TextComponent::text(text).color_rgb(color).italic(false)
 }
 
+const BAR_SEGMENTS: &str = "||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||";
+
 pub fn colored_bar(
     label: &str,
     current: u64,
@@ -40,24 +43,25 @@ pub fn colored_bar(
     fill_color: RgbColor,
     suffix: &str,
 ) -> TextComponent {
+    let clamped_w = width.min(BAR_SEGMENTS.len());
     let filled = if needed == 0 {
-        width
+        clamped_w
     } else {
-        ((current.min(needed) as f64 / needed as f64) * width as f64)
+        ((current.min(needed) as f64 / needed as f64) * clamped_w as f64)
             .round()
-            .min(width as f64) as usize
+            .min(clamped_w as f64) as usize
     };
-    let empty = width - filled;
+    let empty = clamped_w - filled;
     TextComponent::text(label)
         .color_rgb(TEXT_MUTED)
         .italic(false)
         .add_child(
-            TextComponent::text(&"|".repeat(filled))
+            TextComponent::text(&BAR_SEGMENTS[..filled])
                 .color_rgb(fill_color)
                 .italic(false),
         )
         .add_child(
-            TextComponent::text(&"|".repeat(empty))
+            TextComponent::text(&BAR_SEGMENTS[..empty])
                 .color_rgb(BAR_EMPTY)
                 .italic(false),
         )
@@ -194,7 +198,7 @@ async fn skill_item(
     def: &SkillDef,
     skills: &PlayerSkills,
     available: u32,
-    total_spent: u32,
+    qualifying_spent: u32,
     cfg: &PluginConfig,
 ) -> ItemStack {
     let lang = cfg.lang;
@@ -207,7 +211,15 @@ async fn skill_item(
     );
     let branch_color = branch_rgb(def.branch);
     let name = skill_name(def, lang);
-    let effect = skill_effect(def, lang);
+    let dynamic_effect = has_chain_stat(def).then(|| {
+        format_skill_effect_with(
+            def,
+            lang == Lang::En,
+            cfg.vein_miner_max_chance_percent,
+            cfg.tree_feller_max_chance_percent,
+        )
+    });
+    let effect = dynamic_effect.as_deref().unwrap_or_else(|| skill_effect(def, lang));
 
     let (title_text, title_color, bold) = match state {
         NodeState::Maxed => (format!("{name} [{}]", tr(lang, "Penuh", "Max")), branch_color, true),
@@ -234,14 +246,14 @@ async fn skill_item(
             branch_color,
         ),
         NodeState::Locked => {
-            if min_spent > 0 && total_spent < min_spent {
+            if min_spent > 0 && qualifying_spent < min_spent {
                 plain_line(
                     &match lang {
                         Lang::Id => format!(
-                            "Syarat: total {min_spent} poin terpakai ({total_spent}/{min_spent})."
+                            "Syarat: {min_spent} poin cabang lain terpakai ({qualifying_spent}/{min_spent})."
                         ),
                         Lang::En => format!(
-                            "Requires {min_spent} total points spent ({total_spent}/{min_spent})."
+                            "Requires {min_spent} points spent in other branches ({qualifying_spent}/{min_spent})."
                         ),
                     },
                     TEXT_LOCKED,
@@ -453,14 +465,16 @@ pub async fn build_skill_slots(
     let lang = cfg.lang;
     let mut slots: Vec<Option<ItemStack>> = (0..54).map(|_| None).collect();
 
+    let black_pane = pane("black_stained_glass_pane", " ").await;
+    let gray_pane = pane("gray_stained_glass_pane", " ").await;
     for slot in [
         1usize, 2, 3, 5, 6, 7, 9, 17, 18, 26, 27, 35, 36, 44, 48, 50, 51, 52,
     ] {
-        slots[slot] = Some(pane("black_stained_glass_pane", " ").await);
+        slots[slot] = Some(black_pane.clone().await);
     }
     for slot in 10usize..=43 {
         if slots[slot].is_none() {
-            slots[slot] = Some(pane("gray_stained_glass_pane", " ").await);
+            slots[slot] = Some(gray_pane.clone().await);
         }
     }
 
@@ -475,6 +489,7 @@ pub async fn build_skill_slots(
     let (level, _, _) =
         skills.xp_progress_with(cfg.max_level, cfg.base_xp_per_level, cfg.xp_step_per_level);
     let spent = skills.spent_points();
+    let non_mastery_spent = skills.non_mastery_spent_points();
     let max_pts = skills.max_possible_points();
     let (total_unlocked, total_nodes) = skills.total_unlocked_count();
 
@@ -491,8 +506,9 @@ pub async fn build_skill_slots(
         ),
         plain_line(tr(lang, "Bonus aktif:", "Active bonuses:"), TEXT_MUTED),
     ];
-    profile_lore.extend(active_bonus_summary(
+    profile_lore.extend(active_bonus_summary_totals(
         skills,
+        &totals,
         lang,
         cfg.vein_miner_base_limit,
         cfg.vein_miner_max_bonus,
@@ -771,11 +787,7 @@ pub async fn build_skill_slots(
                         ),
                         plain_line("/sk help | /sk top | /sk version", TEXT_LOCKED),
                         plain_line(
-                            &format!(
-                                "NXSkills v{} (b{}) by JustSEMI",
-                                env!("CARGO_PKG_VERSION"),
-                                crate::PLUGIN_BUILD
-                            ),
+                            &format!("NXSkills v{} by JustSEMI", env!("CARGO_PKG_VERSION")),
                             TEXT_LOCKED,
                         ),
                     ],
@@ -811,9 +823,14 @@ pub async fn build_skill_slots(
             slots[SLOT_HUB_HEADER as usize] =
                 Some(branch_card_item(branch, skills, cfg, true).await);
 
+            let qualifying_spent = if branch == Branch::Mastery {
+                non_mastery_spent
+            } else {
+                spent
+            };
             for def in branch_page_skills(branch, safe_page) {
                 slots[def.slot as usize] =
-                    Some(skill_item(def, skills, available, spent, cfg).await);
+                    Some(skill_item(def, skills, available, qualifying_spent, cfg).await);
             }
 
             if total_pages > 1 {
@@ -900,6 +917,20 @@ pub async fn build_skill_slots(
                     tr(lang, "Pintasan", "Shortcuts")
                 )
             };
+            let info_source = if branch == Branch::Mastery {
+                match lang {
+                    Lang::Id => format!(
+                        "Baris atas {} poin | bawah {} poin cabang lain",
+                        cfg.mastery_unlock_page1, cfg.mastery_unlock_page2
+                    ),
+                    Lang::En => format!(
+                        "Top row {} pts | bottom row {} pts in other branches",
+                        cfg.mastery_unlock_page1, cfg.mastery_unlock_page2
+                    ),
+                }
+            } else {
+                branch_xp_source(branch, lang).to_string()
+            };
             slots[SLOT_BRANCH_INFO as usize] = Some(
                 make_item(
                     "compass",
@@ -909,7 +940,7 @@ pub async fn build_skill_slots(
                         .bold(true)
                         .italic(false),
                     vec![
-                        plain_line(branch_xp_source(branch, lang), TEXT_CREAM),
+                        plain_line(&info_source, TEXT_CREAM),
                         plain_line(
                             &format!(
                                 "{}: {branch_unlocked}/{branch_total}",
@@ -927,11 +958,7 @@ pub async fn build_skill_slots(
                         ),
                         plain_line(&shortcut_line, TEXT_LOCKED),
                         plain_line(
-                            &format!(
-                                "NXSkills v{} (b{}) by JustSEMI",
-                                env!("CARGO_PKG_VERSION"),
-                                crate::PLUGIN_BUILD
-                            ),
+                            &format!("NXSkills v{} by JustSEMI", env!("CARGO_PKG_VERSION")),
                             TEXT_LOCKED,
                         ),
                     ],

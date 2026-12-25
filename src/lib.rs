@@ -1,29 +1,32 @@
 mod config;
 mod gui;
 mod i18n;
+mod richtext;
 mod skills;
 mod storage;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pumpkin_plugin_api::{
-    Context, EntityType, EventHandler, EventPriority, EventRef, Inventory, ItemStack, ItemStackExt,
-    Plugin, PluginMetadata, Result, Screen, Server, TextComponent,
+    Context, Enchantment, EntityType, EventHandler, EventPriority, EventRef, Inventory, ItemStack,
+    ItemStackExt, Plugin, PluginMetadata, Result, Screen, Server, TextComponent,
     command::{
-        Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, ConsumedArgs,
-        StringType,
+        Arg, ArgumentType, Command, CommandError, CommandNode, CommandSender, CommandSuggestion,
+        CommandSuggestions, ConsumedArgs, StringType, SuggestionRequest,
     },
-    commands::CommandHandler,
+    commands::{CommandHandler, CommandSuggestionHandler},
     common::{BlockPos, GameMode, RgbColor},
     events::{
-        BlockBreakEvent, BlockPlaceEvent, EntityDamageByEntityEvent, EntityDeathEvent,
-        InventoryClickEvent, InventoryCloseEvent, PlayerDropItemEvent, PlayerExpChangeEvent,
-        PlayerFishEvent, PlayerHarvestBlockEvent, PlayerItemConsumeEvent, PlayerItemHeldEvent,
-        PlayerJoinEvent, PlayerLeaveEvent, PlayerRespawnEvent, PlayerSwapHandsEvent,
+        BlockBreakEvent, BlockPistonExtendEvent, BlockPistonRetractEvent, BlockPlaceEvent,
+        EntityDamageByEntityEvent, EntityDeathEvent, InventoryClickEvent, InventoryCloseEvent,
+        PlayerDropItemEvent, PlayerExpChangeEvent, PlayerFishEvent, PlayerHarvestBlockEvent,
+        PlayerItemConsumeEvent, PlayerItemHeldEvent, PlayerJoinEvent, PlayerLeaveEvent,
+        PlayerRespawnEvent, PlayerSwapHandsEvent,
     },
     host::{
         command::Number,
@@ -41,7 +44,7 @@ use tracing::{info, warn};
 
 use crate::config::{
     Lang, LeaderboardEntry, PluginConfig, SoundPreset, load_leaderboard, load_or_create_config,
-    save_leaderboard, top_entries,
+    load_placed_blocks, save_leaderboard, save_placed_blocks, top_entries,
 };
 use crate::gui::{build_skill_slots, colored_bar, create_skill_gui};
 use crate::i18n::{branch_label, skill_name, tr};
@@ -50,34 +53,40 @@ use crate::skills::{
     CONSUME_POLL_INTERVAL_TICKS, ConsumeEventOutcome, ConsumePollOutcome, PendingConsume,
     PlayerSkills, SLOT_BACK_TO_HUB, SLOT_CLOSE, SLOT_FELLER_TOGGLE, SLOT_JUMP_BACK,
     SLOT_JUMP_NEXT, SLOT_NEXT_PAGE, SLOT_POINTS, SLOT_PREV_PAGE, SLOT_RESET, SLOT_VEIN_TOGGLE,
-    UpgradeError, XpSource, apply_consume_event, bonus_crop_drop, bonus_dig_drop, bonus_ore_drop,
-    classify_block, evaluate_consume_poll, is_crop_mature, normalize_item_key, pick_from,
-    reset_cooldown_remaining, should_proc_bonus_x10, skill_by_branch_page_slot, skill_def,
+    StatTotals, UpgradeError, XpSource, apply_consume_event, bonus_crop_drop, bonus_dig_drop,
+    bonus_ore_drop, classify_block, evaluate_consume_poll, is_crop_mature, normalize_item_key,
+    pick_from, reset_cooldown_remaining, should_proc_bonus_x10, skill_by_branch_page_slot,
+    skill_def,
 };
 use crate::storage::{
-    active_bonus_summary, apply_attributes, apply_axe_attributes, load_player_skills,
-    save_player_skills,
+    active_bonus_summary_totals, apply_attributes_totals, apply_axe_attributes_totals,
+    load_player_skills, save_player_skills,
 };
 
 type UuidKey = (u64, u64);
-type BlockKey = (String, i32, i32, i32);
+type CompactBlockKey = (u16, i32, i32, i32);
 
 const PLUGIN_AUTHOR: &str = "JustSEMI";
 const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PLUGIN_BUILD: u32 = 11;
 const PERM_USE: &str = "nxskills:use";
 const PERM_ADMIN: &str = "nxskills:admin";
 const MAX_TRACKED_HITS: usize = 512;
+const MAX_HIT_CONTRIBUTORS: usize = 4;
 const HIT_TTL_SECS: u64 = 30;
-const MAX_PLACED_BLOCKS: usize = 4096;
+const MAX_PLACED_BLOCKS: usize = 32_768;
+const PLACED_FLUSH_INTERVAL_SECS: u64 = 60;
+const PLAYER_FLUSH_INTERVAL_SECS: u64 = 30;
+const LEADERBOARD_FLUSH_INTERVAL_SECS: u64 = 30;
+const NXAUTH_CACHE_TTL_SECS: u64 = 15;
+const FISH_ENTITY_COOLDOWN_SECS: u64 = 10;
 // Skip at most 1 refresh cycle during flashes so vanilla's ~60-tick fade never leaves a blank gap.
 const BAR_FLASH_SKIP_CYCLES: u8 = 1;
 
-const COLOR_CREAM: RgbColor = RgbColor { r: 0xD9, g: 0xD2, b: 0xC5 };
-const COLOR_ACCENT: RgbColor = RgbColor { r: 0xF2, g: 0xC9, b: 0x4C };
-const COLOR_DONE: RgbColor = RgbColor { r: 0x7A, g: 0xC2, b: 0x6F };
-const COLOR_MUTED: RgbColor = RgbColor { r: 0xA6, g: 0x9E, b: 0x92 };
-const COLOR_WARN: RgbColor = RgbColor { r: 0xE0, g: 0x6C, b: 0x5A };
+const COLOR_CREAM: RgbColor = RgbColor { r: 0xF4, g: 0xF2, b: 0xF8 };
+const COLOR_ACCENT: RgbColor = RgbColor { r: 0xB7, g: 0x84, b: 0xF7 };
+const COLOR_DONE: RgbColor = RgbColor { r: 0x86, g: 0xE0, b: 0xA3 };
+const COLOR_MUTED: RgbColor = RgbColor { r: 0x9C, g: 0x94, b: 0xA8 };
+const COLOR_WARN: RgbColor = RgbColor { r: 0xF2, g: 0x7D, b: 0x8F };
 const LEVELUP_RULE: &str = "------------------------";
 
 struct OpenMenuState {
@@ -85,9 +94,10 @@ struct OpenMenuState {
     page: u8,
     confirm_reset: bool,
     inv: Arc<Inventory>,
+    seq: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct BarSnapshot {
     lang: Lang,
     show_bar: bool,
@@ -98,13 +108,50 @@ struct BarSnapshot {
     total_xp: u64,
     xp_pct: u32,
     available_points: u32,
+    unlocked: usize,
+    total_skills: usize,
     skip_cycles: u8,
+}
+
+struct BarCacheEntry {
+    snap: BarSnapshot,
+    branch: Branch,
+    json: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PushedNxVar {
+    name: String,
+    level: u32,
+    max_level: u32,
+    cur_xp: u64,
+    next_xp: u64,
+    total_xp: u64,
+    xp_pct: u32,
+    available_points: u32,
+    unlocked: usize,
+    total_skills: usize,
+}
+
+struct CachedPlayerSkills {
+    skills: PlayerSkills,
+    totals: StatTotals,
+    dirty: bool,
+    version: u64,
+}
+
+struct HitEntry {
+    last_attacker: Uuid,
+    ts: u64,
+    is_slime_like: bool,
+    contributors: Vec<(Uuid, f32)>,
 }
 
 impl BarSnapshot {
     fn from_skills(skills: &PlayerSkills, cfg: &PluginConfig, skip_cycles: u8) -> Self {
         let (level, cur_xp, next_xp) =
             skills.xp_progress_with(cfg.max_level, cfg.base_xp_per_level, cfg.xp_step_per_level);
+        let (unlocked, total_skills) = skills.total_unlocked_count();
         Self {
             lang: cfg.lang,
             show_bar: skills.show_bar,
@@ -125,6 +172,8 @@ impl BarSnapshot {
                 cfg.base_xp_per_level,
                 cfg.xp_step_per_level,
             ),
+            unlocked,
+            total_skills,
             skip_cycles,
         }
     }
@@ -144,72 +193,232 @@ fn localized_req_list(reqs: &[usize], lang: Lang) -> String {
 }
 
 struct PlacedBlockCache {
-    order: VecDeque<BlockKey>,
-    set: HashSet<BlockKey>,
+    world_to_id: HashMap<String, u16>,
+    id_to_world: Vec<String>,
+    entries: HashMap<CompactBlockKey, u64>,
+    // Sequence queue for O(1) FIFO eviction; stale removed keys are skipped lazily.
+    order: VecDeque<(u64, CompactBlockKey)>,
+    next_seq: u64,
+    dirty: bool,
+    mutation_seq: u64,
 }
 
 impl PlacedBlockCache {
     fn new() -> Self {
         Self {
+            world_to_id: HashMap::new(),
+            id_to_world: Vec::new(),
+            entries: HashMap::new(),
             order: VecDeque::new(),
-            set: HashSet::new(),
+            next_seq: 1,
+            dirty: false,
+            mutation_seq: 0,
         }
     }
 
-    fn record(&mut self, key: BlockKey) {
-        if self.set.contains(&key) {
+    fn world_id(&self, world_name: &str) -> Option<u16> {
+        self.world_to_id.get(world_name).copied()
+    }
+
+    fn intern_world(&mut self, world_name: &str) -> Option<u16> {
+        if let Some(&id) = self.world_to_id.get(world_name) {
+            return Some(id);
+        }
+        let id = u16::try_from(self.id_to_world.len()).ok()?;
+        self.id_to_world.push(world_name.to_string());
+        self.world_to_id.insert(world_name.to_string(), id);
+        Some(id)
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.mutation_seq = self.mutation_seq.saturating_add(1);
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.order.len() > MAX_PLACED_BLOCKS.saturating_mul(2)
+            || (self.order.len() > 2048 && self.order.len() > self.entries.len().saturating_mul(4))
+        {
+            self.order
+                .retain(|(seq, key)| self.entries.get(key) == Some(seq));
+        }
+    }
+
+    fn evict_for_insert(&mut self) {
+        while self.entries.len() >= MAX_PLACED_BLOCKS {
+            let Some((seq, key)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&key) == Some(&seq) {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    fn record(&mut self, world_name: &str, x: i32, y: i32, z: i32) {
+        let Some(wid) = self.intern_world(world_name) else {
+            return;
+        };
+        let key = (wid, x, y, z);
+        if self.entries.contains_key(&key) {
             return;
         }
-        if self.order.len() >= MAX_PLACED_BLOCKS
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.set.remove(&oldest);
-        }
-        self.set.insert(key.clone());
-        self.order.push_back(key);
+        self.evict_for_insert();
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.entries.insert(key, seq);
+        self.order.push_back((seq, key));
+        self.maybe_compact();
+        self.mark_dirty();
     }
 
-    fn take(&mut self, key: &BlockKey) -> bool {
-        if !self.set.remove(key) {
+    fn take(&mut self, world_name: &str, x: i32, y: i32, z: i32) -> bool {
+        let Some(wid) = self.world_id(world_name) else {
             return false;
+        };
+        if self.entries.remove(&(wid, x, y, z)).is_some() {
+            self.mark_dirty();
+            true
+        } else {
+            false
         }
-        if let Some(idx) = self.order.iter().rposition(|k| k == key) {
-            self.order.remove(idx);
-        }
-        true
     }
 
-    fn contains(&self, key: &BlockKey) -> bool {
-        self.set.contains(key)
+    fn contains_id(&self, wid: u16, x: i32, y: i32, z: i32) -> bool {
+        self.entries.contains_key(&(wid, x, y, z))
+    }
+
+    fn shift_blocks(&mut self, world_name: &str, blocks: &[BlockPos], dx: i32, dy: i32, dz: i32) {
+        let Some(wid) = self.world_id(world_name) else {
+            return;
+        };
+        let mut moved = Vec::new();
+        for pos in blocks {
+            let old_key = (wid, pos.x, pos.y, pos.z);
+            if self.entries.remove(&old_key).is_some() {
+                moved.push((
+                    wid,
+                    pos.x.saturating_add(dx),
+                    pos.y.saturating_add(dy),
+                    pos.z.saturating_add(dz),
+                ));
+            }
+        }
+        if moved.is_empty() {
+            return;
+        }
+        // Remove all old positions before inserting destinations so pushed neighbors do not collide.
+        for new_key in moved {
+            if !self.entries.contains_key(&new_key) {
+                self.evict_for_insert();
+            }
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.saturating_add(1);
+            self.entries.insert(new_key, seq);
+            self.order.push_back((seq, new_key));
+        }
+        self.maybe_compact();
+        self.mark_dirty();
+    }
+
+    fn load_from(&mut self, worlds: Vec<String>, blocks: Vec<CompactBlockKey>) {
+        self.world_to_id.clear();
+        self.id_to_world.clear();
+        self.entries.clear();
+        self.order.clear();
+        self.next_seq = 1;
+        for (idx, name) in worlds.into_iter().enumerate() {
+            if !name.is_empty() && let Ok(id) = u16::try_from(idx) {
+                self.world_to_id.insert(name.clone(), id);
+            }
+            self.id_to_world.push(name);
+        }
+        for (wid, x, y, z) in blocks {
+            if !self
+                .id_to_world
+                .get(wid as usize)
+                .is_some_and(|w| !w.is_empty())
+            {
+                continue;
+            }
+            let key = (wid, x, y, z);
+            if self.entries.contains_key(&key) {
+                continue;
+            }
+            self.evict_for_insert();
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.saturating_add(1);
+            self.entries.insert(key, seq);
+            self.order.push_back((seq, key));
+        }
+        self.dirty = false;
+        self.mutation_seq = 0;
+    }
+
+    fn snapshot_if_dirty(&self) -> Option<(Vec<String>, Vec<CompactBlockKey>, u64)> {
+        if !self.dirty {
+            return None;
+        }
+        let mut live: Vec<(u64, CompactBlockKey)> =
+            self.entries.iter().map(|(&k, &s)| (s, k)).collect();
+        live.sort_unstable_by_key(|&(s, _)| s);
+        let blocks = live.into_iter().map(|(_, k)| k).collect();
+        Some((self.id_to_world.clone(), blocks, self.mutation_seq))
+    }
+
+    fn mark_saved(&mut self, saved_seq: u64) {
+        if self.mutation_seq == saved_seq {
+            self.dirty = false;
+        }
     }
 }
 
-static CONFIG: LazyLock<Mutex<PluginConfig>> =
-    LazyLock::new(|| Mutex::new(PluginConfig::default()));
+static CONFIG: LazyLock<Mutex<Arc<PluginConfig>>> =
+    LazyLock::new(|| Mutex::new(Arc::new(PluginConfig::default())));
 
 static DATA_DIR: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
 
 static LEADERBOARD: LazyLock<Mutex<HashMap<String, LeaderboardEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+static PLAYER_CACHE: LazyLock<Mutex<HashMap<UuidKey, CachedPlayerSkills>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 static OPEN_MENUS: LazyLock<Mutex<HashMap<UuidKey, OpenMenuState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_MENU_SEQ: AtomicU64 = AtomicU64::new(1);
 
 static LAST_BRANCH: LazyLock<Mutex<HashMap<UuidKey, Branch>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static BAR_CACHE: LazyLock<Mutex<HashMap<UuidKey, BarSnapshot>>> =
+static BAR_CACHE: LazyLock<Mutex<HashMap<UuidKey, BarCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static LAST_PUSHED_NXVARS: LazyLock<Mutex<HashMap<UuidKey, PushedNxVar>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static FISH_ENTITY_COOLDOWN: LazyLock<Mutex<HashMap<UuidKey, u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static BAR_TASK_ID: LazyLock<Mutex<Option<u32>>> = LazyLock::new(|| Mutex::new(None));
 static BAR_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
-static DATA_DIR_WRITABLE: AtomicBool = AtomicBool::new(false);
+static DATA_DIR_RETRY_AT: AtomicU64 = AtomicU64::new(0);
+static DATA_DIR_FAIL_COUNT: AtomicU32 = AtomicU32::new(0);
+static LEADERBOARD_DIRTY: AtomicBool = AtomicBool::new(false);
+static LAST_LEADERBOARD_SAVE: AtomicU64 = AtomicU64::new(0);
+static LAST_PLACED_SAVE: AtomicU64 = AtomicU64::new(0);
+static LAST_PLAYER_SAVE: AtomicU64 = AtomicU64::new(0);
+static NXAUTH_LOADED: AtomicBool = AtomicBool::new(false);
+static NXAUTH_CHECKED_AT: AtomicU64 = AtomicU64::new(0);
 
-// Tracks entity_id -> (last attacking player UUID, unix timestamp) because EntityDeathEvent carries no killer UUID.
-static RECENT_HITS: LazyLock<Mutex<HashMap<i32, (Uuid, u64)>>> =
+static HIT_WORLD_IDS: LazyLock<Mutex<HashMap<String, u16>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-// FIFO cache blocks place-and-break XP farming without persisting every placed block to disk.
+// Tracks (world_id, entity_id) -> hit contributors because EntityDeathEvent carries no killer UUID or world.
+static RECENT_HITS: LazyLock<Mutex<HashMap<(u16, i32), HitEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// Persisted bounded FIFO cache blocks place-and-break XP farming across restarts.
 static PLACED_BLOCKS: LazyLock<Mutex<PlacedBlockCache>> =
     LazyLock::new(|| Mutex::new(PlacedBlockCache::new()));
 
@@ -222,6 +431,278 @@ static PENDING_CONSUMES: LazyLock<Mutex<HashMap<UuidKey, PendingConsume>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_CONSUME_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+fn can_write_data_dir(now: u64) -> bool {
+    let retry_at = DATA_DIR_RETRY_AT.load(Ordering::Relaxed);
+    retry_at == 0 || now >= retry_at
+}
+
+fn record_data_write_ok() {
+    DATA_DIR_FAIL_COUNT.store(0, Ordering::Relaxed);
+    DATA_DIR_RETRY_AT.store(0, Ordering::Relaxed);
+}
+
+fn record_data_write_err(err: &str, label: &str, now: u64) {
+    let fails = DATA_DIR_FAIL_COUNT.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    let backoff = match fails {
+        1 => 10,
+        2 => 30,
+        3 => 60,
+        4 => 120,
+        _ => 300,
+    };
+    DATA_DIR_RETRY_AT.store(now.saturating_add(backoff), Ordering::Relaxed);
+    warn!("{err} ({label}); retrying disk writes in {backoff}s.");
+}
+
+fn is_nxauth_loaded(server: &Server, force_refresh: bool) -> bool {
+    let now = now_unix_secs();
+    let checked = NXAUTH_CHECKED_AT.load(Ordering::Relaxed);
+    if !force_refresh && checked != 0 && now.saturating_sub(checked) < NXAUTH_CACHE_TTL_SECS {
+        return NXAUTH_LOADED.load(Ordering::Relaxed);
+    }
+    let loaded = server
+        .get_all_permissions()
+        .iter()
+        .any(|p| p.node == "nxauth:use");
+    NXAUTH_LOADED.store(loaded, Ordering::Relaxed);
+    NXAUTH_CHECKED_AT.store(now, Ordering::Relaxed);
+    loaded
+}
+
+async fn is_player_unauth(server: &Server, key: UuidKey) -> bool {
+    if !is_nxauth_loaded(server, false) {
+        return false;
+    }
+    let query = format!("is_unauth:{:016x}:{:016x}", key.0, key.1).into_bytes();
+    match pumpkin_plugin_api::host::ipc::send_ipc_message("nxauth".to_string(), query).await {
+        Ok(Ok(reply)) => reply.first() == Some(&b'1'),
+        // Fail closed on transient IPC errors while NXAuth is loaded.
+        _ => true,
+    }
+}
+
+async fn ensure_cached_skills(player: &Player, default_show_bar: bool) -> (PlayerSkills, StatTotals) {
+    let key = uuid_key(player.get_id());
+    if let Ok(cache) = PLAYER_CACHE.lock()
+        && let Some(entry) = cache.get(&key)
+    {
+        return (entry.skills.clone(), entry.totals.clone());
+    }
+    let (loaded, needs_save) = load_player_skills(player, default_show_bar).await;
+    let computed_totals = loaded.compute_totals();
+    let (skills, totals, flush_migration) = {
+        let Ok(mut cache) = PLAYER_CACHE.lock() else {
+            return (loaded, computed_totals);
+        };
+        let mut inserted = false;
+        let entry = cache.entry(key).or_insert_with(|| {
+            inserted = true;
+            CachedPlayerSkills {
+                skills: loaded,
+                totals: computed_totals,
+                dirty: needs_save,
+                version: u64::from(needs_save),
+            }
+        });
+        (
+            entry.skills.clone(),
+            entry.totals.clone(),
+            inserted && needs_save,
+        )
+    };
+    if flush_migration {
+        flush_player_skills(player).await;
+    }
+    (skills, totals)
+}
+
+async fn mutate_player_skills<R>(
+    player: &Player,
+    default_show_bar: bool,
+    f: impl FnOnce(&mut PlayerSkills) -> (R, bool, bool),
+) -> (R, PlayerSkills, StatTotals) {
+    let key = uuid_key(player.get_id());
+    let _ = ensure_cached_skills(player, default_show_bar).await;
+    let Ok(mut cache) = PLAYER_CACHE.lock() else {
+        let mut tmp = PlayerSkills {
+            show_bar: default_show_bar,
+            ..PlayerSkills::default()
+        };
+        let (res, _, _) = f(&mut tmp);
+        let totals = tmp.compute_totals();
+        return (res, tmp, totals);
+    };
+    let entry = cache.entry(key).or_insert_with(|| {
+        let skills = PlayerSkills {
+            show_bar: default_show_bar,
+            ..PlayerSkills::default()
+        };
+        let totals = skills.compute_totals();
+        CachedPlayerSkills {
+            skills,
+            totals,
+            dirty: false,
+            version: 0,
+        }
+    });
+    let (res, recompute_totals, mark_dirty) = f(&mut entry.skills);
+    if recompute_totals {
+        entry.totals = entry.skills.compute_totals();
+    }
+    if mark_dirty {
+        entry.dirty = true;
+        entry.version = entry.version.saturating_add(1);
+    }
+    (res, entry.skills.clone(), entry.totals.clone())
+}
+
+async fn flush_player_skills(player: &Player) {
+    let key = uuid_key(player.get_id());
+    let snapshot = {
+        let Ok(cache) = PLAYER_CACHE.lock() else {
+            return;
+        };
+        let Some(entry) = cache.get(&key) else {
+            return;
+        };
+        if !entry.dirty {
+            return;
+        }
+        (entry.skills.clone(), entry.version)
+    };
+    save_player_skills(player, &snapshot.0).await;
+    if let Ok(mut cache) = PLAYER_CACHE.lock()
+        && let Some(entry) = cache.get_mut(&key)
+        && entry.version == snapshot.1
+    {
+        entry.dirty = false;
+    }
+}
+
+async fn flush_and_evict_player(player: &Player) {
+    let key = uuid_key(player.get_id());
+    for _ in 0..3 {
+        let snapshot = {
+            let Ok(mut cache) = PLAYER_CACHE.lock() else {
+                return;
+            };
+            let Some(entry) = cache.get(&key) else {
+                return;
+            };
+            if !entry.dirty {
+                cache.remove(&key);
+                return;
+            }
+            (entry.skills.clone(), entry.version)
+        };
+        save_player_skills(player, &snapshot.0).await;
+        if let Ok(mut cache) = PLAYER_CACHE.lock() {
+            if cache.get(&key).is_some_and(|e| e.version == snapshot.1) {
+                cache.remove(&key);
+                return;
+            }
+        }
+    }
+}
+
+async fn flush_all_dirty_players(server: &Server) {
+    let dirty_players: Vec<Player> = {
+        let Ok(cache) = PLAYER_CACHE.lock() else {
+            return;
+        };
+        if !cache.values().any(|e| e.dirty) {
+            return;
+        }
+        server
+            .get_all_players()
+            .into_iter()
+            .filter(|p| {
+                let k = uuid_key(p.get_id());
+                cache.get(&k).is_some_and(|e| e.dirty)
+            })
+            .collect()
+    };
+    for player in dirty_players {
+        flush_player_skills(&player).await;
+    }
+}
+
+fn flush_placed_blocks_if_dirty(force: bool) {
+    let now = now_unix_secs();
+    if !force && now.saturating_sub(LAST_PLACED_SAVE.load(Ordering::Relaxed)) < PLACED_FLUSH_INTERVAL_SECS {
+        return;
+    }
+    if !can_write_data_dir(now) {
+        return;
+    }
+    let Some(dir) = current_data_dir() else {
+        return;
+    };
+    let snapshot = PLACED_BLOCKS
+        .lock()
+        .ok()
+        .and_then(|c| c.snapshot_if_dirty());
+    let Some((worlds, blocks, seq)) = snapshot else {
+        return;
+    };
+    LAST_PLACED_SAVE.store(now, Ordering::Relaxed);
+    match save_placed_blocks(&dir, &worlds, &blocks) {
+        Ok(()) => {
+            record_data_write_ok();
+            if let Ok(mut cache) = PLACED_BLOCKS.lock() {
+                cache.mark_saved(seq);
+            }
+        }
+        Err(err) => record_data_write_err(&err, "placed_blocks.tsv", now),
+    }
+}
+
+fn flush_leaderboard_if_dirty(cfg: &PluginConfig, force: bool) {
+    if !cfg.leaderboard_enabled || !LEADERBOARD_DIRTY.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = now_unix_secs();
+    if !force
+        && now.saturating_sub(LAST_LEADERBOARD_SAVE.load(Ordering::Relaxed))
+            < LEADERBOARD_FLUSH_INTERVAL_SECS
+    {
+        return;
+    }
+    if !can_write_data_dir(now) {
+        return;
+    }
+    let Some(dir) = current_data_dir() else {
+        return;
+    };
+    let snapshot = LEADERBOARD
+        .lock()
+        .ok()
+        .map(|board| board.clone())
+        .filter(|b| !b.is_empty());
+    let Some(data) = snapshot else {
+        LEADERBOARD_DIRTY.store(false, Ordering::Relaxed);
+        return;
+    };
+    LAST_LEADERBOARD_SAVE.store(now, Ordering::Relaxed);
+    match save_leaderboard(&dir, &data) {
+        Ok(()) => {
+            LEADERBOARD_DIRTY.store(false, Ordering::Relaxed);
+            record_data_write_ok();
+        }
+        Err(err) => record_data_write_err(&err, "leaderboard.tsv", now),
+    }
+}
+
+fn eq_item_key(raw: &str, target_lower: &str) -> bool {
+    let trimmed = raw.trim();
+    let stripped = if trimmed.len() >= 10 && trimmed[..10].eq_ignore_ascii_case("minecraft:") {
+        &trimmed[10..]
+    } else {
+        trimmed
+    };
+    stripped.eq_ignore_ascii_case(target_lower)
+}
+
 fn clear_pending_consume(key: &UuidKey) {
     if let Ok(mut pending) = PENDING_CONSUMES.lock() {
         pending.remove(key);
@@ -231,19 +712,13 @@ fn clear_pending_consume(key: &UuidKey) {
 async fn count_player_item(player: &Player, target_key: &str) -> u32 {
     let inv = player.get_inventory();
     let mut total = 0u32;
-    for slot in inv.get_storage_contents() {
-        if let Some(item) = slot
-            && normalize_item_key(&item.get_registry_key().await) == target_key
-        {
-            total = total.saturating_add(u32::from(item.get_count().await));
-        }
-    }
-    if let Some(item) = inv.get_off_hand()
-        && normalize_item_key(&item.get_registry_key().await) == target_key
+    if let Some(offhand) = inv.get_off_hand()
+        && eq_item_key(&offhand.get_registry_key().await, target_key)
     {
-        total = total.saturating_add(u32::from(item.get_count().await));
+        total = total.saturating_add(u32::from(offhand.get_count().await));
     }
-    total
+    let qualified = format!("minecraft:{target_key}");
+    total.saturating_add(inv.as_inventory().count_item(&qualified))
 }
 
 fn schedule_consume_poll(player_id: Uuid, token: u64, item_key: String, polls_left: u8, delay: u64) {
@@ -318,8 +793,11 @@ fn schedule_consume_poll(player_id: Uuid, token: u64, item_key: String, polls_le
     });
 }
 
-fn current_config() -> PluginConfig {
-    CONFIG.lock().map(|c| c.clone()).unwrap_or_default()
+fn current_config() -> Arc<PluginConfig> {
+    CONFIG
+        .lock()
+        .map(|c| Arc::clone(&c))
+        .unwrap_or_else(|_| Arc::new(PluginConfig::default()))
 }
 
 fn current_data_dir() -> Option<PathBuf> {
@@ -331,7 +809,30 @@ fn uuid_key(id: Uuid) -> UuidKey {
 }
 
 fn rgb_text(text: &str, color: RgbColor) -> TextComponent {
-    TextComponent::text(text).color_rgb(color).italic(false)
+    TextComponent::text(text).color_rgb(color).bold(false).italic(false)
+}
+
+fn styled_text(raw: &str, default_color: RgbColor, default_bold: bool) -> TextComponent {
+    let base = crate::richtext::HexRgb {
+        r: default_color.r,
+        g: default_color.g,
+        b: default_color.b,
+    };
+    let spans = crate::richtext::parse_styled_spans(raw, base);
+    let mut root = TextComponent::text("").bold(false).italic(false);
+    for span in spans {
+        root = root.add_child(
+            TextComponent::text(&span.text)
+                .color_rgb(RgbColor {
+                    r: span.color.r,
+                    g: span.color.g,
+                    b: span.color.b,
+                })
+                .bold(span.bold || default_bold)
+                .italic(span.italic),
+        );
+    }
+    root
 }
 
 fn branch_color(branch: Branch) -> RgbColor {
@@ -390,7 +891,7 @@ fn format_levelup_template(
         .replace("{branch}", branch_name)
 }
 
-fn sync_leaderboard_entry(player: &Player, skills: &PlayerSkills, cfg: &PluginConfig, persist: bool) {
+fn sync_leaderboard_entry(player: &Player, skills: &PlayerSkills, cfg: &PluginConfig, force_persist: bool) {
     if !cfg.leaderboard_enabled {
         return;
     }
@@ -402,19 +903,11 @@ fn sync_leaderboard_entry(player: &Player, skills: &PlayerSkills, cfg: &PluginCo
         xp: skills.xp,
         spent: skills.spent_points(),
     };
-    let snapshot = if let Ok(mut board) = LEADERBOARD.lock() {
+    if let Ok(mut board) = LEADERBOARD.lock() {
         board.insert(uuid_str, entry);
-        persist.then(|| board.clone())
-    } else {
-        None
-    };
-    if DATA_DIR_WRITABLE.load(Ordering::Relaxed)
-        && let (Some(dir), Some(data)) = (current_data_dir(), snapshot)
-        && let Err(err) = save_leaderboard(&dir, &data)
-    {
-        DATA_DIR_WRITABLE.store(false, Ordering::Relaxed);
-        warn!("{err}; disabling further leaderboard disk writes until /sk admin reload.");
+        LEADERBOARD_DIRTY.store(true, Ordering::Relaxed);
     }
+    flush_leaderboard_if_dirty(cfg, force_persist);
 }
 
 fn format_hotbar_bar(snap: &BarSnapshot, branch: Branch) -> TextComponent {
@@ -455,12 +948,47 @@ fn format_hotbar_bar(snap: &BarSnapshot, branch: Branch) -> TextComponent {
     )
 }
 
-fn update_bar_cache(
+fn sanitize_ipc_field(raw: &str) -> Cow<'_, str> {
+    if raw.contains(['\t', '\r', '\n', '=']) {
+        Cow::Owned(
+            raw.chars()
+                .filter(|c| !matches!(c, '\t' | '\r' | '\n' | '='))
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(raw)
+    }
+}
+
+fn bar_component_from_cache(json: &str, snap: &BarSnapshot, branch: Branch) -> TextComponent {
+    if !json.is_empty()
+        && let Ok(comp) = TextComponent::from_json(json)
+    {
+        return comp;
+    }
+    format_hotbar_bar(snap, branch)
+}
+
+async fn update_bar_cache(
+    server: &Server,
     player: &Player,
     skills: &PlayerSkills,
     cfg: &PluginConfig,
     branch_hint: Option<Branch>,
     skip: u8,
+) {
+    let key = uuid_key(player.get_id());
+    let unauth = is_player_unauth(server, key).await;
+    update_bar_cache_with_auth(player, skills, cfg, branch_hint, skip, unauth);
+}
+
+fn update_bar_cache_with_auth(
+    player: &Player,
+    skills: &PlayerSkills,
+    cfg: &PluginConfig,
+    branch_hint: Option<Branch>,
+    skip: u8,
+    unauth: bool,
 ) {
     let key = uuid_key(player.get_id());
     let branch = if let Some(hint) = branch_hint {
@@ -472,88 +1000,222 @@ fn update_bar_cache(
         last_branch_for(key)
     };
     let snap = BarSnapshot::from_skills(skills, cfg, skip);
+    let mut send_comp = None;
     if let Ok(mut cache) = BAR_CACHE.lock() {
-        cache.insert(key, snap);
+        let reuse = cache
+            .get(&key)
+            .filter(|e| e.branch == branch && e.snap.show_bar == snap.show_bar && e.snap.lang == snap.lang && e.snap.level == snap.level && e.snap.max_level == snap.max_level && e.snap.cur_xp == snap.cur_xp && e.snap.next_xp == snap.next_xp && e.snap.total_xp == snap.total_xp && e.snap.xp_pct == snap.xp_pct && e.snap.available_points == snap.available_points)
+            .map(|e| e.json.clone());
+        let cached_json = match reuse {
+            Some(j) => j,
+            None => {
+                if snap.show_bar {
+                    format_hotbar_bar(&snap, branch).to_json()
+                } else {
+                    String::new()
+                }
+            }
+        };
+        if skip == 0 && !unauth && snap.show_bar {
+            send_comp = Some(bar_component_from_cache(&cached_json, &snap, branch));
+        }
+        cache.insert(
+            key,
+            BarCacheEntry {
+                snap,
+                branch,
+                json: cached_json,
+            },
+        );
     }
-    if skip == 0 {
-        if snap.show_bar {
-            player.send_system_message(format_hotbar_bar(&snap, branch), true);
+    if skip == 0 && !unauth {
+        if let Some(comp) = send_comp {
+            player.send_system_message(comp, true);
         } else {
             player.send_system_message(TextComponent::text(""), true);
         }
     }
 }
 
-fn mark_flash(
+async fn mark_flash(
+    server: &Server,
     player: &Player,
     skills: &PlayerSkills,
     cfg: &PluginConfig,
     branch_hint: Option<Branch>,
     msg: TextComponent,
 ) {
-    update_bar_cache(player, skills, cfg, branch_hint, BAR_FLASH_SKIP_CYCLES);
+    let key = uuid_key(player.get_id());
+    if is_player_unauth(server, key).await {
+        update_bar_cache_with_auth(player, skills, cfg, branch_hint, BAR_FLASH_SKIP_CYCLES, true);
+        return;
+    }
+    update_bar_cache_with_auth(player, skills, cfg, branch_hint, BAR_FLASH_SKIP_CYCLES, false);
     player.send_system_message(msg, true);
+}
+
+static VARS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+async fn push_nxvar_skills(key: UuidKey, raw_name: &str, snap: &BarSnapshot) {
+    let clean_name = sanitize_ipc_field(raw_name);
+    let next_state = PushedNxVar {
+        name: clean_name.to_string(),
+        level: snap.level,
+        max_level: snap.max_level,
+        cur_xp: snap.cur_xp,
+        next_xp: snap.next_xp,
+        total_xp: snap.total_xp,
+        xp_pct: snap.xp_pct,
+        available_points: snap.available_points,
+        unlocked: snap.unlocked,
+        total_skills: snap.total_skills,
+    };
+    if VARS_REGISTERED.load(Ordering::Relaxed)
+        && LAST_PUSHED_NXVARS
+            .lock()
+            .ok()
+            .is_some_and(|map| map.get(&key) == Some(&next_state))
+    {
+        return;
+    }
+    if !VARS_REGISTERED.load(Ordering::Relaxed) {
+        let reg = b"nxvar:register\tnxskills\tlevel,max_level,xp,next_xp,total_xp,xp_pct,points,unlocked,total_skills\tNXSkills level, XP, and points".to_vec();
+        if let Ok(Ok(_)) =
+            pumpkin_plugin_api::host::ipc::send_ipc_message("nxcore".to_string(), reg).await
+        {
+            VARS_REGISTERED.store(true, Ordering::Relaxed);
+        } else {
+            return;
+        }
+    }
+    let uid = format!("{:016x}{:016x}", key.0, key.1);
+    let payload = format!(
+        "nxvar:set_player\t{uid}\t{}\tnxskills\tlevel={}\tmax_level={}\txp={}\tnext_xp={}\ttotal_xp={}\txp_pct={}%\tpoints={}\tunlocked={}\ttotal_skills={}",
+        clean_name,
+        snap.level,
+        snap.max_level,
+        snap.cur_xp,
+        snap.next_xp,
+        snap.total_xp,
+        snap.xp_pct,
+        snap.available_points,
+        snap.unlocked,
+        snap.total_skills
+    )
+    .into_bytes();
+    match pumpkin_plugin_api::host::ipc::send_ipc_message("nxcore".to_string(), payload).await {
+        Ok(Ok(_)) => {
+            if let Ok(mut pushed) = LAST_PUSHED_NXVARS.lock() {
+                pushed.insert(key, next_state);
+            }
+        }
+        _ => {
+            VARS_REGISTERED.store(false, Ordering::Relaxed);
+            if let Ok(mut pushed) = LAST_PUSHED_NXVARS.lock() {
+                pushed.clear();
+            }
+        }
+    }
+}
+
+async fn clear_nxvar_player(key: UuidKey) {
+    if let Ok(mut pushed) = LAST_PUSHED_NXVARS.lock() {
+        pushed.remove(&key);
+    }
+    let uid = format!("{:016x}{:016x}", key.0, key.1);
+    let payload = format!("nxvar:clear_player\t{uid}").into_bytes();
+    if !matches!(
+        pumpkin_plugin_api::host::ipc::send_ipc_message("nxcore".to_string(), payload).await,
+        Ok(Ok(_))
+    ) {
+        VARS_REGISTERED.store(false, Ordering::Relaxed);
+    }
 }
 
 fn start_actionbar_task(refresh_ticks: u64) {
     let period = refresh_ticks.clamp(10, 100);
     let task_id =
         scheduler::schedule_repeating_task(20, period, |server| async move {
+            let now = now_unix_secs();
+            if now.saturating_sub(LAST_PLAYER_SAVE.load(Ordering::Relaxed)) >= PLAYER_FLUSH_INTERVAL_SECS {
+                LAST_PLAYER_SAVE.store(now, Ordering::Relaxed);
+                flush_all_dirty_players(&server).await;
+            }
+            let cfg = current_config();
+            flush_placed_blocks_if_dirty(false);
+            flush_leaderboard_if_dirty(&cfg, false);
+
             let players = server.get_all_players();
             if players.is_empty() {
                 if let Ok(mut cache) = BAR_CACHE.lock() {
                     cache.clear();
                 }
+                if let Ok(mut pushed) = LAST_PUSHED_NXVARS.lock() {
+                    pushed.clear();
+                }
                 return;
             }
 
             let mut online_keys = HashSet::with_capacity(players.len());
-            let mut missing = Vec::new();
-            let mut to_draw = Vec::new();
+            let mut missing_indices = Vec::new();
+            let mut entries: Vec<(usize, UuidKey, String, BarSnapshot, Branch, String, bool)> =
+                Vec::with_capacity(players.len());
 
             if let Ok(mut cache) = BAR_CACHE.lock() {
-                for player in &players {
+                for (idx, player) in players.iter().enumerate() {
                     let key = uuid_key(player.get_id());
                     online_keys.insert(key);
                     match cache.get_mut(&key) {
-                        Some(snap) => {
-                            if !snap.show_bar {
-                                continue;
-                            }
-                            if snap.skip_cycles > 0 {
-                                snap.skip_cycles -= 1;
-                                continue;
-                            }
-                            to_draw.push((key, *snap));
+                        Some(entry) => {
+                            let should_draw = if !entry.snap.show_bar {
+                                false
+                            } else if entry.snap.skip_cycles > 0 {
+                                entry.snap.skip_cycles -= 1;
+                                false
+                            } else {
+                                true
+                            };
+                            entries.push((
+                                idx,
+                                key,
+                                player.get_name(),
+                                entry.snap,
+                                entry.branch,
+                                entry.json.clone(),
+                                should_draw,
+                            ));
                         }
-                        None => missing.push(player.get_id()),
+                        None => missing_indices.push((idx, key)),
                     }
                 }
                 cache.retain(|k, _| online_keys.contains(k));
             }
-
-            // Re-hydrate online players if cache missed them (e.g. join timing or reload).
-            for uuid in missing {
-                if let Some(player) = server.get_player_by_uuid(uuid) {
-                    let cfg = current_config();
-                    let skills = load_player_skills(&player, cfg.hotbar_bar_default).await;
-                    update_bar_cache(&player, &skills, &cfg, None, 0);
-                }
+            if let Ok(mut pushed) = LAST_PUSHED_NXVARS.lock() {
+                pushed.retain(|k, _| online_keys.contains(k));
             }
 
-            for (key, snap) in to_draw {
-                let uuid = Uuid {
-                    high: key.0,
-                    low: key.1,
-                };
-                if let Some(player) = server.get_player_by_uuid(uuid) {
+            for (idx, key) in missing_indices {
+                if is_player_unauth(&server, key).await {
+                    continue;
+                }
+                let player = &players[idx];
+                let (skills, _) = ensure_cached_skills(player, cfg.hotbar_bar_default).await;
+                update_bar_cache_with_auth(player, &skills, &cfg, None, 0, false);
+                let snap = BarSnapshot::from_skills(&skills, &cfg, 0);
+                push_nxvar_skills(key, &player.get_name(), &snap).await;
+            }
+
+            for (idx, key, name, snap, branch, json, should_draw) in entries {
+                if is_player_unauth(&server, key).await {
+                    continue;
+                }
+                push_nxvar_skills(key, &name, &snap).await;
+                if should_draw {
+                    let player = &players[idx];
                     if !BAR_LOGGED_ONCE.swap(true, Ordering::Relaxed) {
-                        info!(
-                            "NXSkills hotbar overlay tick active (sending to {}).",
-                            player.get_name()
-                        );
+                        info!("NXSkills hotbar overlay tick active (sending to {name}).");
                     }
-                    player.send_system_message(format_hotbar_bar(&snap, last_branch_for(key)), true);
+                    player.send_system_message(bar_component_from_cache(&json, &snap, branch), true);
                 }
             }
         });
@@ -571,11 +1233,21 @@ async fn open_menu(
     confirm_reset: bool,
 ) {
     let key = uuid_key(player.get_id());
+    let had_open = OPEN_MENUS
+        .lock()
+        .ok()
+        .is_some_and(|mut menus| menus.remove(&key).is_some());
+    if had_open {
+        // Close any previous menu before registering the new handle so close events do not wipe it.
+        player.close_inventory().await;
+    }
+
     let safe_page = branch.map_or(0, |b| page.min(b.page_count() - 1));
     if let (Some(b), Ok(mut last)) = (branch, LAST_BRANCH.lock()) {
         last.insert(key, b);
     }
 
+    let seq = NEXT_MENU_SEQ.fetch_add(1, Ordering::Relaxed);
     let (gui, inv) = create_skill_gui(skills, cfg, branch, safe_page, confirm_reset).await;
     if let Ok(mut menus) = OPEN_MENUS.lock() {
         menus.insert(
@@ -585,6 +1257,7 @@ async fn open_menu(
                 page: safe_page,
                 confirm_reset,
                 inv: Arc::new(inv),
+                seq,
             },
         );
     }
@@ -602,7 +1275,7 @@ async fn refresh_menu(
 ) {
     let key = uuid_key(player.get_id());
     let safe_page = branch.map_or(0, |b| page.min(b.page_count() - 1));
-    let inv = {
+    let (inv, my_seq) = {
         let Ok(mut menus) = OPEN_MENUS.lock() else {
             return;
         };
@@ -611,10 +1284,12 @@ async fn refresh_menu(
             open_menu(player, skills, cfg, branch, safe_page, confirm_reset).await;
             return;
         };
+        let next_seq = NEXT_MENU_SEQ.fetch_add(1, Ordering::Relaxed);
         state.branch = branch;
         state.page = safe_page;
         state.confirm_reset = confirm_reset;
-        Arc::clone(&state.inv)
+        state.seq = next_seq;
+        (Arc::clone(&state.inv), next_seq)
     };
 
     if let (Some(b), Ok(mut last)) = (branch, LAST_BRANCH.lock()) {
@@ -623,6 +1298,13 @@ async fn refresh_menu(
 
     // Update the existing container inventory instead of reopening the window so the cursor stays put.
     let slots = build_skill_slots(skills, cfg, branch, safe_page, confirm_reset).await;
+    let still_current = OPEN_MENUS
+        .lock()
+        .ok()
+        .is_some_and(|menus| menus.get(&key).is_some_and(|s| s.seq == my_seq));
+    if !still_current {
+        return;
+    }
     inv.set_all_items(slots).await;
     player.get_inventory().sync();
 }
@@ -692,7 +1374,7 @@ fn send_levelup_notification(
                 available,
                 b_label,
             );
-            rgb_text(&sub, COLOR_CREAM)
+            styled_text(&sub, COLOR_CREAM, false)
         } else {
             rgb_text(&format!("Lv {old_level} -> {new_level}"), COLOR_CREAM)
                 .add_child(rgb_text("  |  ", COLOR_MUTED))
@@ -712,12 +1394,7 @@ fn send_levelup_notification(
             cfg.levelup_title_fade_out_ticks,
         );
         player.show_subtitle(subtitle_comp);
-        player.show_title(
-            TextComponent::text(&title_str)
-                .color_rgb(COLOR_ACCENT)
-                .bold(true)
-                .italic(false),
-        );
+        player.show_title(styled_text(&title_str, COLOR_ACCENT, true));
     }
 
     if cfg.levelup_chat {
@@ -768,43 +1445,62 @@ fn send_levelup_notification(
         let name = player.get_name();
         let self_id = uuid_key(player.get_id());
         let mid_text = tr(cfg.lang, " mencapai Level Skill ", " reached Skill Level ");
-        for other in server_ref.get_all_players() {
-            if uuid_key(other.get_id()) != self_id {
-                let notice = TextComponent::text(&name)
-                    .color_rgb(COLOR_ACCENT)
+        let template_json = TextComponent::text(&name)
+            .color_rgb(COLOR_ACCENT)
+            .bold(true)
+            .italic(false)
+            .add_child(rgb_text(mid_text, COLOR_MUTED))
+            .add_child(
+                TextComponent::text(&format!("{new_level}!"))
+                    .color_rgb(COLOR_CREAM)
                     .bold(true)
-                    .italic(false)
-                    .add_child(rgb_text(mid_text, COLOR_MUTED))
-                    .add_child(
-                        TextComponent::text(&format!("{new_level}!"))
-                            .color_rgb(COLOR_CREAM)
-                            .bold(true)
-                            .italic(false),
-                    );
+                    .italic(false),
+            )
+            .to_json();
+        for other in server_ref.get_all_players() {
+            if uuid_key(other.get_id()) != self_id
+                && let Ok(notice) = TextComponent::from_json(&template_json)
+            {
                 other.send_system_message(notice, false);
             }
         }
     }
 }
 
-async fn grant_xp_loaded(
+async fn grant_xp(
     server_ref: &Server,
     player: &Player,
     branch: Branch,
     base_xp: u64,
-    mut skills: PlayerSkills,
-    cfg: PluginConfig,
-) -> (PlayerSkills, PluginConfig) {
+) -> (PlayerSkills, StatTotals, Arc<PluginConfig>) {
+    let cfg = current_config();
     let xp_mult = cfg.combined_xp_percent(branch.command_name_en());
-    let gained = skills.scaled_xp_with(branch, base_xp, xp_mult);
-    let old_level = skills.level_with(cfg.max_level, cfg.base_xp_per_level, cfg.xp_step_per_level);
-    let leveled_up = skills.add_xp_with(
-        gained,
-        cfg.max_level,
-        cfg.base_xp_per_level,
-        cfg.xp_step_per_level,
-    );
-    save_player_skills(player, &skills).await;
+    let ((gained, old_level, leveled_up), skills, totals) =
+        mutate_player_skills(player, cfg.hotbar_bar_default, |skills| {
+            let gained = skills.scaled_xp_accum(branch, base_xp, xp_mult);
+            let old_level =
+                skills.level_with(cfg.max_level, cfg.base_xp_per_level, cfg.xp_step_per_level);
+            let leveled_up = if gained > 0 {
+                skills.add_xp_with(
+                    gained,
+                    cfg.max_level,
+                    cfg.base_xp_per_level,
+                    cfg.xp_step_per_level,
+                )
+            } else {
+                None
+            };
+            ((gained, old_level, leveled_up), false, true)
+        })
+        .await;
+
+    if gained == 0 {
+        return (skills, totals, cfg);
+    }
+
+    if leveled_up.is_some() {
+        flush_player_skills(player).await;
+    }
     sync_leaderboard_entry(player, &skills, &cfg, leveled_up.is_some());
 
     let snap = BarSnapshot::from_skills(&skills, &cfg, BAR_FLASH_SKIP_CYCLES);
@@ -837,9 +1533,9 @@ async fn grant_xp_loaded(
             .color_rgb(COLOR_ACCENT)
             .bold(true)
             .italic(false);
-            mark_flash(player, &skills, &cfg, Some(branch), short);
+            mark_flash(server_ref, player, &skills, &cfg, Some(branch), short).await;
         } else {
-            update_bar_cache(player, &skills, &cfg, Some(branch), 0);
+            update_bar_cache(server_ref, player, &skills, &cfg, Some(branch), 0).await;
         }
     } else if skills.show_bar {
         let popup = rgb_text(
@@ -847,23 +1543,12 @@ async fn grant_xp_loaded(
             branch_color(branch),
         )
         .add_child(format_hotbar_bar(&snap, branch));
-        mark_flash(player, &skills, &cfg, Some(branch), popup);
+        mark_flash(server_ref, player, &skills, &cfg, Some(branch), popup).await;
     } else {
-        update_bar_cache(player, &skills, &cfg, Some(branch), 0);
+        update_bar_cache(server_ref, player, &skills, &cfg, Some(branch), 0).await;
     }
 
-    (skills, cfg)
-}
-
-async fn grant_xp(
-    server_ref: &Server,
-    player: &Player,
-    branch: Branch,
-    base_xp: u64,
-) -> (PlayerSkills, PluginConfig) {
-    let cfg = current_config();
-    let skills = load_player_skills(player, cfg.hotbar_bar_default).await;
-    grant_xp_loaded(server_ref, player, branch, base_xp, skills, cfg).await
+    (skills, totals, cfg)
 }
 
 fn find_online_player_by_name(server: &Server, target_name: &str) -> Option<Player> {
@@ -904,9 +1589,19 @@ async fn is_pickaxe_for_block(player: &Player, block_name: &str) -> bool {
     item.is_correct_for_drops(qualified).await
 }
 
-async fn sync_player_attributes(player: &Player, skills: &PlayerSkills) {
-    apply_attributes(player, skills);
-    apply_axe_attributes(player, skills, is_holding_axe(player).await);
+async fn tool_has_silk_touch(player: &Player) -> bool {
+    let Some(item) = player.get_inventory().get_main_hand() else {
+        return false;
+    };
+    item.get_enchantments()
+        .await
+        .into_iter()
+        .any(|e| e.enchantment == Enchantment::SilkTouch && e.level > 0)
+}
+
+async fn sync_player_attributes(player: &Player, totals: &StatTotals) {
+    apply_attributes_totals(player, totals);
+    apply_axe_attributes_totals(player, totals, is_holding_axe(player).await);
 }
 
 fn is_hostile_mob(entity_type: EntityType) -> bool {
@@ -958,28 +1653,85 @@ fn is_hostile_mob(entity_type: EntityType) -> bool {
     )
 }
 
-fn record_hit(entity_id: i32, attacker: Uuid) {
+fn hit_world_id(world_name: &str) -> Option<u16> {
+    let Ok(mut map) = HIT_WORLD_IDS.lock() else {
+        return None;
+    };
+    if let Some(&id) = map.get(world_name) {
+        return Some(id);
+    }
+    let next = u16::try_from(map.len()).ok()?;
+    map.insert(world_name.to_string(), next);
+    Some(next)
+}
+
+fn record_hit(world_name: &str, entity_id: i32, attacker: Uuid, damage: f32, is_slime_like: bool) {
+    if !damage.is_finite() || damage <= 0.0 {
+        return;
+    }
+    let Some(wid) = hit_world_id(world_name) else {
+        return;
+    };
+    let key = (wid, entity_id);
     let now = now_unix_secs();
     let Ok(mut hits) = RECENT_HITS.lock() else {
         return;
     };
-    hits.retain(|_, (_, ts)| now.saturating_sub(*ts) <= HIT_TTL_SECS);
-    if hits.len() >= MAX_TRACKED_HITS && !hits.contains_key(&entity_id) {
-        if let Some(oldest_id) = hits
+    hits.retain(|_, entry| now.saturating_sub(entry.ts) <= HIT_TTL_SECS);
+    if hits.len() >= MAX_TRACKED_HITS
+        && !hits.contains_key(&key)
+        && let Some(oldest_key) = hits
             .iter()
-            .min_by_key(|(_, (_, ts))| *ts)
-            .map(|(&id, _)| id)
-        {
-            hits.remove(&oldest_id);
-        }
+            .min_by_key(|(_, entry)| entry.ts)
+            .map(|(&k, _)| k)
+    {
+        hits.remove(&oldest_key);
     }
-    hits.insert(entity_id, (attacker, now));
+    let entry = hits.entry(key).or_insert_with(|| HitEntry {
+        last_attacker: attacker,
+        ts: now,
+        is_slime_like,
+        contributors: Vec::with_capacity(MAX_HIT_CONTRIBUTORS),
+    });
+    entry.last_attacker = attacker;
+    entry.ts = now;
+    entry.is_slime_like = is_slime_like;
+    if let Some((_, dmg)) = entry
+        .contributors
+        .iter_mut()
+        .find(|(id, _)| id.high == attacker.high && id.low == attacker.low)
+    {
+        *dmg += damage;
+    } else if entry.contributors.len() < MAX_HIT_CONTRIBUTORS {
+        entry.contributors.push((attacker, damage));
+    } else if let Some(min_slot) = entry
+        .contributors
+        .iter_mut()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        && damage > min_slot.1
+    {
+        *min_slot = (attacker, damage);
+    }
 }
 
-fn take_hit(entity_id: i32) -> Option<Uuid> {
+fn take_hit(entity_id: i32) -> Option<(Uuid, bool)> {
     let now = now_unix_secs();
-    let (attacker, ts) = RECENT_HITS.lock().ok()?.remove(&entity_id)?;
-    (now.saturating_sub(ts) <= HIT_TTL_SECS).then_some(attacker)
+    let Ok(mut hits) = RECENT_HITS.lock() else {
+        return None;
+    };
+    // EntityDeathEvent lacks target_world in Pumpkin 0.3.0 WIT, so pick the freshest matching entity_id.
+    let best_key = hits
+        .iter()
+        .filter(|((_, eid), entry)| *eid == entity_id && now.saturating_sub(entry.ts) <= HIT_TTL_SECS)
+        .max_by_key(|(_, entry)| entry.ts)
+        .map(|(&k, _)| k)?;
+    let entry = hits.remove(&best_key)?;
+    let winner = entry
+        .contributors
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(entry.last_attacker, |&(id, _)| id);
+    Some((winner, entry.is_slime_like))
 }
 
 fn collect_vein_positions(
@@ -1005,6 +1757,10 @@ fn collect_vein_positions(
         (0, 0, -1),
     ];
 
+    // Lock PLACED_BLOCKS once outside the synchronous BFS loop.
+    let placed_guard = PLACED_BLOCKS.lock().ok();
+    let placed_wid = placed_guard.as_ref().and_then(|c| c.world_id(world_id));
+
     while let Some(pos) = queue.pop_front() {
         if result.len() >= limit {
             break;
@@ -1018,8 +1774,9 @@ fn collect_vein_positions(
             if !visited.insert((next.x, next.y, next.z)) {
                 continue;
             }
-            let block_key = (world_id.to_string(), next.x, next.y, next.z);
-            if PLACED_BLOCKS.lock().ok().is_some_and(|c| c.contains(&block_key)) {
+            if let (Some(c), Some(wid)) = (placed_guard.as_ref(), placed_wid)
+                && c.contains_id(wid, next.x, next.y, next.z)
+            {
                 continue;
             }
             let name = world_ref.get_block(next).name;
@@ -1050,6 +1807,9 @@ fn collect_tree_positions(
     visited.insert((origin.x, origin.y, origin.z));
     queue.push_back(origin);
 
+    let placed_guard = PLACED_BLOCKS.lock().ok();
+    let placed_wid = placed_guard.as_ref().and_then(|c| c.world_id(world_id));
+
     while let Some(pos) = queue.pop_front() {
         if result.len() >= limit {
             break;
@@ -1074,8 +1834,9 @@ fn collect_tree_positions(
                     if !visited.insert((next.x, next.y, next.z)) {
                         continue;
                     }
-                    let block_key = (world_id.to_string(), next.x, next.y, next.z);
-                    if PLACED_BLOCKS.lock().ok().is_some_and(|c| c.contains(&block_key)) {
+                    if let (Some(c), Some(wid)) = (placed_guard.as_ref(), placed_wid)
+                        && c.contains_id(wid, next.x, next.y, next.z)
+                    {
                         continue;
                     }
                     let name = world_ref.get_block(next).name;
@@ -1129,7 +1890,7 @@ impl CommandHandler for SkillsOpenCmd {
     async fn handle(
         &self,
         sender: CommandSender,
-        _server: Server,
+        server: Server,
         args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
         let Some(player) = sender.as_player() else {
@@ -1144,6 +1905,9 @@ impl CommandHandler for SkillsOpenCmd {
             ));
             return Ok(0);
         };
+        if is_player_unauth(&server, uuid_key(player.get_id())).await {
+            return Ok(0);
+        }
         let cfg = current_config();
         let page = if self.use_page_arg {
             match args.get_value("page") {
@@ -1154,9 +1918,9 @@ impl CommandHandler for SkillsOpenCmd {
         } else {
             0
         };
-        let skills = load_player_skills(&player, cfg.hotbar_bar_default).await;
-        sync_player_attributes(&player, &skills).await;
-        update_bar_cache(&player, &skills, &cfg, self.branch_override, 0);
+        let (skills, totals) = ensure_cached_skills(&player, cfg.hotbar_bar_default).await;
+        sync_player_attributes(&player, &totals).await;
+        update_bar_cache_with_auth(&player, &skills, &cfg, self.branch_override, 0, false);
         open_menu(&player, &skills, &cfg, self.branch_override, page, false).await;
         Ok(1)
     }
@@ -1168,12 +1932,17 @@ impl CommandHandler for SkillsVersionCmd {
     async fn handle(
         &self,
         sender: CommandSender,
-        _server: Server,
+        server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        if let Some(player) = sender.as_player()
+            && is_player_unauth(&server, uuid_key(player.get_id())).await
+        {
+            return Ok(0);
+        }
         let lang = current_config().lang;
         sender.send_message(
-            TextComponent::text(&format!("NXSkills v{PLUGIN_VERSION} (build {PLUGIN_BUILD})"))
+            TextComponent::text(&format!("NXSkills v{PLUGIN_VERSION}"))
                 .color_rgb(COLOR_ACCENT)
                 .bold(true)
                 .italic(false)
@@ -1205,9 +1974,14 @@ impl CommandHandler for SkillsHelpCmd {
     async fn handle(
         &self,
         sender: CommandSender,
-        _server: Server,
+        server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        if let Some(player) = sender.as_player()
+            && is_player_unauth(&server, uuid_key(player.get_id())).await
+        {
+            return Ok(0);
+        }
         let lang = current_config().lang;
         sender.send_message(
             TextComponent::text(&format!(
@@ -1252,16 +2026,16 @@ impl CommandHandler for SkillsHelpCmd {
         if sender.is_console() || sender.has_permission(PERM_ADMIN.to_string()).await {
             let admin_lines = match lang {
                 Lang::Id => [
-                    "/nxskills admin grant <nama> <1-50> : tambah poin bonus (OP)",
-                    "/nxskills admin addxp <nama> <1-50000> [cabang] : tambah XP (OP)",
-                    "/nxskills admin reset <nama> : reset skill pemain (OP)",
-                    "/nxskills admin reload : muat ulang config.toml (OP)",
+                    "/nxskills grant <nama> <1-50> : tambah poin bonus (OP)",
+                    "/nxskills addxp <nama> <1-50000> [cabang] : tambah XP (OP)",
+                    "/nxskills reset <nama> : reset skill pemain (OP)",
+                    "/nxskills reload : muat ulang config.toml (OP)",
                 ],
                 Lang::En => [
-                    "/nxskills admin grant <player> <1-50> : grant bonus points (OP)",
-                    "/nxskills admin addxp <player> <1-50000> [branch] : grant XP (OP)",
-                    "/nxskills admin reset <player> : reset a player's skills (OP)",
-                    "/nxskills admin reload : reload config.toml (OP)",
+                    "/nxskills grant <player> <1-50> : grant bonus points (OP)",
+                    "/nxskills addxp <player> <1-50000> [branch] : grant XP (OP)",
+                    "/nxskills reset <player> : reset a player's skills (OP)",
+                    "/nxskills reload : reload config.toml (OP)",
                 ],
             };
             for line in admin_lines {
@@ -1278,9 +2052,14 @@ impl CommandHandler for SkillsTopCmd {
     async fn handle(
         &self,
         sender: CommandSender,
-        _server: Server,
+        server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        if let Some(player) = sender.as_player()
+            && is_player_unauth(&server, uuid_key(player.get_id())).await
+        {
+            return Ok(0);
+        }
         let lang = current_config().lang;
         let rows = LEADERBOARD
             .lock()
@@ -1335,7 +2114,7 @@ impl CommandHandler for SkillsInfoCmd {
     async fn handle(
         &self,
         sender: CommandSender,
-        _server: Server,
+        server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
         let cfg = current_config();
@@ -1350,12 +2129,16 @@ impl CommandHandler for SkillsInfoCmd {
             ));
             return Ok(0);
         };
-        let skills = load_player_skills(&player, cfg.hotbar_bar_default).await;
+        if is_player_unauth(&server, uuid_key(player.get_id())).await {
+            return Ok(0);
+        }
+        let (skills, totals) = ensure_cached_skills(&player, cfg.hotbar_bar_default).await;
         let branch = last_branch_for(uuid_key(player.get_id()));
         let snap = BarSnapshot::from_skills(&skills, &cfg, 0);
         sender.send_message(format_hotbar_bar(&snap, branch));
-        for line in active_bonus_summary(
+        for line in active_bonus_summary_totals(
             &skills,
+            &totals,
             cfg.lang,
             cfg.vein_miner_base_limit,
             cfg.vein_miner_max_bonus,
@@ -1376,7 +2159,7 @@ impl CommandHandler for SkillsBarToggleCmd {
     async fn handle(
         &self,
         sender: CommandSender,
-        _server: Server,
+        server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
         let cfg = current_config();
@@ -1391,10 +2174,16 @@ impl CommandHandler for SkillsBarToggleCmd {
             ));
             return Ok(0);
         };
-        let mut skills = load_player_skills(&player, cfg.hotbar_bar_default).await;
-        skills.show_bar = !skills.show_bar;
-        save_player_skills(&player, &skills).await;
-        update_bar_cache(&player, &skills, &cfg, None, 0);
+        if is_player_unauth(&server, uuid_key(player.get_id())).await {
+            return Ok(0);
+        }
+        let (_, skills, _) = mutate_player_skills(&player, cfg.hotbar_bar_default, |s| {
+            s.show_bar = !s.show_bar;
+            ((), false, true)
+        })
+        .await;
+        flush_player_skills(&player).await;
+        update_bar_cache_with_auth(&player, &skills, &cfg, None, 0, false);
         let msg = match (cfg.lang, skills.show_bar) {
             (Lang::Id, true) => "Progress bar Pohon Skill ditampilkan di atas hotbar.",
             (Lang::Id, false) => "Progress bar Pohon Skill disembunyikan.",
@@ -1412,8 +2201,7 @@ enum ActiveToggle {
     Feller,
 }
 
-async fn toggle_active_ability(
-    player: &Player,
+fn apply_active_toggle(
     skills: &mut PlayerSkills,
     cfg: &PluginConfig,
     kind: ActiveToggle,
@@ -1428,7 +2216,6 @@ async fn toggle_active_ability(
             (tr(cfg.lang, "Tebang Tuntas", "Tree Feller"), skills.feller_enabled)
         }
     };
-    save_player_skills(player, skills).await;
     let state_word = if enabled {
         tr(cfg.lang, "aktif", "enabled")
     } else {
@@ -1453,7 +2240,7 @@ impl CommandHandler for SkillsToggleActiveCmd {
     async fn handle(
         &self,
         sender: CommandSender,
-        _server: Server,
+        server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
         let cfg = current_config();
@@ -1468,16 +2255,23 @@ impl CommandHandler for SkillsToggleActiveCmd {
             ));
             return Ok(0);
         };
-        let mut skills = load_player_skills(&player, cfg.hotbar_bar_default).await;
-        let (msg, color) = toggle_active_ability(&player, &mut skills, &cfg, self.kind).await;
-        mark_flash(&player, &skills, &cfg, None, rgb_text(&msg, color));
+        if is_player_unauth(&server, uuid_key(player.get_id())).await {
+            return Ok(0);
+        }
+        let kind = self.kind;
+        let ((msg, color), skills, _) = mutate_player_skills(&player, cfg.hotbar_bar_default, |s| {
+            let res = apply_active_toggle(s, &cfg, kind);
+            (res, false, true)
+        })
+        .await;
+        flush_player_skills(&player).await;
+        mark_flash(&server, &player, &skills, &cfg, None, rgb_text(&msg, color)).await;
         sender.send_message(rgb_text(&msg, color));
         Ok(1)
     }
 }
 
 struct SkillsResetCmd {
-    target_branch: Option<Branch>,
     use_arg: bool,
 }
 
@@ -1485,24 +2279,18 @@ impl CommandHandler for SkillsResetCmd {
     async fn handle(
         &self,
         sender: CommandSender,
-        _server: Server,
+        server: Server,
         args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
         let cfg = current_config();
-        let Some(player) = sender.as_player() else {
-            sender.send_error(rgb_text(
-                tr(
-                    cfg.lang,
-                    "Perintah /sk reset hanya untuk pemain.",
-                    "Only players can use /sk reset.",
-                ),
-                COLOR_WARN,
-            ));
+        if let Some(player) = sender.as_player()
+            && is_player_unauth(&server, uuid_key(player.get_id())).await
+        {
             return Ok(0);
-        };
+        }
 
         let branch_opt = if self.use_arg {
-            let raw = match args.get_value("branch") {
+            let raw = match args.get_value("target") {
                 Arg::Simple(s) => s,
                 _ => {
                     return Err(CommandError::CommandFailed(rgb_text(
@@ -1521,36 +2309,101 @@ impl CommandHandler for SkillsResetCmd {
             } else if let Some(branch) = Branch::from_command_name(&lower) {
                 Some(branch)
             } else {
-                return Err(CommandError::CommandFailed(rgb_text(
-                    tr(
-                        cfg.lang,
-                        "Cabang tidak dikenal. Contoh: mining, tambang, combat, all.",
-                        "Unknown branch. Try: mining, digger, combat, woodcutting, farming, fishing, survival, or all.",
-                    ),
-                    COLOR_WARN,
-                )));
+                // Non-branch argument runs admin player reset under a single Brigadier node.
+                if !sender.is_console() && !sender.has_permission(PERM_ADMIN.to_string()).await {
+                    return Err(CommandError::PermissionDenied);
+                }
+                let Some(target) = find_online_player_by_name(&server, &raw) else {
+                    return Err(CommandError::CommandFailed(rgb_text(
+                        &match cfg.lang {
+                            Lang::Id => format!("Pemain {raw} tidak sedang online."),
+                            Lang::En => format!("Player {raw} is not online."),
+                        },
+                        COLOR_WARN,
+                    )));
+                };
+                let (refunded, skills, totals) =
+                    mutate_player_skills(&target, cfg.hotbar_bar_default, |s| {
+                        let r = s.reset_ranks();
+                        (r, r > 0, r > 0)
+                    })
+                    .await;
+                if refunded > 0 {
+                    flush_player_skills(&target).await;
+                }
+                sync_player_attributes(&target, &totals).await;
+                sync_leaderboard_entry(&target, &skills, &cfg, true);
+                update_bar_cache(&server, &target, &skills, &cfg, None, 0).await;
+                refresh_open_menu_if_present(&target, &skills, &cfg).await;
+                sender.send_message(rgb_text(
+                    &match cfg.lang {
+                        Lang::Id => {
+                            format!("Skill milik {raw} direset ({refunded} poin dikembalikan).")
+                        }
+                        Lang::En => {
+                            format!("Reset {raw}'s skills ({refunded} points refunded).")
+                        }
+                    },
+                    COLOR_CREAM,
+                ));
+                return Ok(1);
             }
         } else {
-            self.target_branch
+            None
         };
 
-        let mut skills = load_player_skills(&player, cfg.hotbar_bar_default).await;
-        let now = now_unix_secs();
-        let wait_secs =
-            reset_cooldown_remaining(skills.last_reset_epoch, now, cfg.reset_cooldown_secs);
-        if wait_secs > 0 {
-            let msg = match cfg.lang {
-                Lang::Id => format!("Tunggu {wait_secs} detik sebelum reset lagi."),
-                Lang::En => format!("Wait {wait_secs}s before resetting again."),
-            };
-            sender.send_message(rgb_text(&msg, COLOR_WARN));
+        let Some(player) = sender.as_player() else {
+            sender.send_error(rgb_text(
+                tr(
+                    cfg.lang,
+                    "Gunakan /sk reset <pemain> dari konsol.",
+                    "Usage from console: /sk reset <player>.",
+                ),
+                COLOR_WARN,
+            ));
             return Ok(0);
-        }
-
-        let refunded = match branch_opt {
-            Some(branch) => skills.reset_branch(branch),
-            None => skills.reset_ranks(),
         };
+
+        let now = now_unix_secs();
+        let (outcome, skills, totals) =
+            mutate_player_skills(&player, cfg.hotbar_bar_default, |skills| {
+                let wait_secs = reset_cooldown_remaining(
+                    skills.last_reset_epoch,
+                    now,
+                    cfg.reset_cooldown_secs,
+                );
+                if wait_secs > 0 {
+                    return (Err(wait_secs), false, false);
+                }
+                let (b_ref, m_ref) = match branch_opt {
+                    Some(branch) => skills.reset_branch_with_mastery(
+                        branch,
+                        cfg.mastery_unlock_page1,
+                        cfg.mastery_unlock_page2,
+                    ),
+                    None => (skills.reset_ranks(), 0),
+                };
+                let total_ref = b_ref.saturating_add(m_ref);
+                if total_ref == 0 {
+                    return (Ok((0, 0)), false, false);
+                }
+                skills.last_reset_epoch = now;
+                (Ok((b_ref, m_ref)), true, true)
+            })
+            .await;
+
+        let (branch_refunded, mastery_refunded) = match outcome {
+            Err(wait_secs) => {
+                let msg = match cfg.lang {
+                    Lang::Id => format!("Tunggu {wait_secs} detik sebelum reset lagi."),
+                    Lang::En => format!("Wait {wait_secs}s before resetting again."),
+                };
+                sender.send_message(rgb_text(&msg, COLOR_WARN));
+                return Ok(0);
+            }
+            Ok(pair) => pair,
+        };
+        let refunded = branch_refunded.saturating_add(mastery_refunded);
         if refunded == 0 {
             sender.send_message(rgb_text(
                 tr(
@@ -1562,11 +2415,11 @@ impl CommandHandler for SkillsResetCmd {
             ));
             return Ok(0);
         }
-        skills.last_reset_epoch = now;
-        save_player_skills(&player, &skills).await;
-        sync_player_attributes(&player, &skills).await;
+        flush_player_skills(&player).await;
+        sync_player_attributes(&player, &totals).await;
         sync_leaderboard_entry(&player, &skills, &cfg, true);
-        update_bar_cache(&player, &skills, &cfg, branch_opt, 0);
+        update_bar_cache_with_auth(&player, &skills, &cfg, branch_opt, 0, false);
+        refresh_open_menu_if_present(&player, &skills, &cfg).await;
         player.play_sound(Sound::BlockAnvilUse, SoundCategory::Ui, 0.7, 1.0);
         let available = skills.available_points_with_ppl(
             cfg.starting_points,
@@ -1575,16 +2428,24 @@ impl CommandHandler for SkillsResetCmd {
             cfg.base_xp_per_level,
             cfg.xp_step_per_level,
         );
+        let mastery_note = if mastery_refunded > 0 {
+            match cfg.lang {
+                Lang::Id => format!(" (termasuk {mastery_refunded} poin Masteri)"),
+                Lang::En => format!(" (including {mastery_refunded} Mastery pts)"),
+            }
+        } else {
+            String::new()
+        };
         let msg = match (cfg.lang, branch_opt) {
             (Lang::Id, Some(branch)) => format!(
-                "Reset cabang {} selesai. {refunded} poin dikembalikan (tersedia: {available}).",
+                "Reset cabang {} selesai. {refunded} poin dikembalikan{mastery_note} (tersedia: {available}).",
                 branch_label(branch, cfg.lang)
             ),
             (Lang::Id, None) => format!(
                 "Reset selesai. {refunded} poin dikembalikan (total tersedia: {available})."
             ),
             (Lang::En, Some(branch)) => format!(
-                "{} branch reset. Refunded {refunded} points (available: {available}).",
+                "{} branch reset. Refunded {refunded} points{mastery_note} (available: {available}).",
                 branch_label(branch, cfg.lang)
             ),
             (Lang::En, None) => {
@@ -1593,6 +2454,17 @@ impl CommandHandler for SkillsResetCmd {
         };
         sender.send_message(rgb_text(&msg, COLOR_CREAM));
         Ok(1)
+    }
+}
+
+async fn refresh_open_menu_if_present(player: &Player, skills: &PlayerSkills, cfg: &PluginConfig) {
+    let key = uuid_key(player.get_id());
+    let menu_pos = OPEN_MENUS
+        .lock()
+        .ok()
+        .and_then(|menus| menus.get(&key).map(|s| (s.branch, s.page)));
+    if let Some((branch, page)) = menu_pos {
+        refresh_menu(player, skills, cfg, branch, page, false).await;
     }
 }
 
@@ -1643,11 +2515,15 @@ impl CommandHandler for SkillsAdminGrantCmd {
         };
 
         let cfg = current_config();
-        let mut skills = load_player_skills(&target, cfg.hotbar_bar_default).await;
-        skills.bonus_points = skills.bonus_points.saturating_add(amount);
-        save_player_skills(&target, &skills).await;
+        let (_, skills, _) = mutate_player_skills(&target, cfg.hotbar_bar_default, |s| {
+            s.bonus_points = s.bonus_points.saturating_add(amount);
+            ((), false, true)
+        })
+        .await;
+        flush_player_skills(&target).await;
         sync_leaderboard_entry(&target, &skills, &cfg, true);
-        update_bar_cache(&target, &skills, &cfg, None, 0);
+        update_bar_cache(&server, &target, &skills, &cfg, None, 0).await;
+        refresh_open_menu_if_present(&target, &skills, &cfg).await;
         let available = skills.available_points_with_ppl(
             cfg.starting_points,
             cfg.points_per_level,
@@ -1724,8 +2600,25 @@ impl CommandHandler for SkillsAdminAddXpCmd {
         };
         let branch = if self.use_branch_arg {
             match args.get_value("branch") {
-                Arg::Simple(s) => Branch::from_command_name(&s).unwrap_or(Branch::Survival),
-                _ => Branch::Survival,
+                Arg::Simple(s) => match Branch::from_command_name(&s) {
+                    Some(b) => b,
+                    None => {
+                        return Err(CommandError::CommandFailed(rgb_text(
+                            tr(
+                                lang,
+                                "Cabang tidak dikenal. Contoh: mining, combat, survival.",
+                                "Unknown branch. Try: mining, digger, combat, woodcutting, farming, fishing, survival, or mastery.",
+                            ),
+                            COLOR_WARN,
+                        )));
+                    }
+                },
+                _ => {
+                    return Err(CommandError::CommandFailed(rgb_text(
+                        tr(lang, "Cabang tidak valid.", "Invalid branch."),
+                        COLOR_WARN,
+                    )));
+                }
             }
         } else {
             Branch::Survival
@@ -1748,60 +2641,6 @@ impl CommandHandler for SkillsAdminAddXpCmd {
                 Lang::En => format!("Added {amount} {b_label} XP to {target_name}."),
             },
             COLOR_ACCENT,
-        ));
-        Ok(1)
-    }
-}
-
-struct SkillsAdminResetCmd;
-
-impl CommandHandler for SkillsAdminResetCmd {
-    async fn handle(
-        &self,
-        sender: CommandSender,
-        server: Server,
-        args: ConsumedArgs,
-    ) -> std::result::Result<i32, CommandError> {
-        if !sender.is_console() && !sender.has_permission(PERM_ADMIN.to_string()).await {
-            return Err(CommandError::PermissionDenied);
-        }
-        let lang = current_config().lang;
-        let target_name = match args.get_value("player") {
-            Arg::Simple(s) => s,
-            _ => {
-                return Err(CommandError::CommandFailed(rgb_text(
-                    tr(lang, "Nama pemain tidak valid.", "Invalid player name."),
-                    COLOR_WARN,
-                )));
-            }
-        };
-        let Some(target) = find_online_player_by_name(&server, &target_name) else {
-            return Err(CommandError::CommandFailed(rgb_text(
-                &match lang {
-                    Lang::Id => format!("Pemain {target_name} tidak sedang online."),
-                    Lang::En => format!("Player {target_name} is not online."),
-                },
-                COLOR_WARN,
-            )));
-        };
-
-        let cfg = current_config();
-        let mut skills = load_player_skills(&target, cfg.hotbar_bar_default).await;
-        let refunded = skills.reset_ranks();
-        save_player_skills(&target, &skills).await;
-        sync_player_attributes(&target, &skills).await;
-        sync_leaderboard_entry(&target, &skills, &cfg, true);
-        update_bar_cache(&target, &skills, &cfg, None, 0);
-        sender.send_message(rgb_text(
-            &match cfg.lang {
-                Lang::Id => {
-                    format!("Skill milik {target_name} direset ({refunded} poin dikembalikan).")
-                }
-                Lang::En => {
-                    format!("Reset {target_name}'s skills ({refunded} points refunded).")
-                }
-            },
-            COLOR_CREAM,
         ));
         Ok(1)
     }
@@ -1832,33 +2671,27 @@ impl CommandHandler for SkillsAdminReloadCmd {
         };
         match load_or_create_config(&dir) {
             Ok(cfg) => {
-                DATA_DIR_WRITABLE.store(true, Ordering::Relaxed);
+                record_data_write_ok();
+                let cfg_arc = Arc::new(cfg);
                 if let Ok(mut slot) = CONFIG.lock() {
-                    *slot = cfg.clone();
+                    *slot = Arc::clone(&cfg_arc);
                 }
-                let online_keys: Vec<UuidKey> = BAR_CACHE
-                    .lock()
-                    .map(|cache| cache.keys().copied().collect())
-                    .unwrap_or_default();
-                for key in online_keys {
-                    let uuid = Uuid {
-                        high: key.0,
-                        low: key.1,
-                    };
-                    if let Some(player) = server.get_player_by_uuid(uuid) {
-                        let skills = load_player_skills(&player, cfg.hotbar_bar_default).await;
-                        update_bar_cache(&player, &skills, &cfg, None, 0);
-                    }
+                let _ = is_nxauth_loaded(&server, true);
+                for player in server.get_all_players() {
+                    let (skills, _) = ensure_cached_skills(&player, cfg_arc.hotbar_bar_default).await;
+                    let unauth = is_player_unauth(&server, uuid_key(player.get_id())).await;
+                    update_bar_cache_with_auth(&player, &skills, &cfg_arc, None, 0, unauth);
+                    refresh_open_menu_if_present(&player, &skills, &cfg_arc).await;
                 }
-                let msg = if cfg.lang != prev_lang {
+                let msg = if cfg_arc.lang != prev_lang {
                     tr(
-                        cfg.lang,
+                        cfg_arc.lang,
                         "config.toml dimuat ulang. Buka ulang /sk untuk memperbarui judul menu.",
                         "config.toml reloaded. Reopen /sk to update the menu title.",
                     )
                 } else {
                     tr(
-                        cfg.lang,
+                        cfg_arc.lang,
                         "config.toml berhasil dimuat ulang.",
                         "config.toml reloaded.",
                     )
@@ -1874,13 +2707,17 @@ impl CommandHandler for SkillsAdminReloadCmd {
 struct JoinHandler;
 
 impl EventHandler<PlayerJoinEvent> for JoinHandler {
-    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerJoinEvent>) {
+    async fn handle(&self, server: Server, event: EventRef<'_, PlayerJoinEvent>) {
         let Ok(ev) = event.get() else { return };
         let cfg = current_config();
-        let skills = load_player_skills(&ev.player, cfg.hotbar_bar_default).await;
-        sync_player_attributes(&ev.player, &skills).await;
-        sync_leaderboard_entry(&ev.player, &skills, &cfg, true);
-        update_bar_cache(&ev.player, &skills, &cfg, None, 0);
+        let key = uuid_key(ev.player.get_id());
+        let (skills, totals) = ensure_cached_skills(&ev.player, cfg.hotbar_bar_default).await;
+        sync_player_attributes(&ev.player, &totals).await;
+        sync_leaderboard_entry(&ev.player, &skills, &cfg, false);
+        if is_player_unauth(&server, key).await {
+            return;
+        }
+        update_bar_cache_with_auth(&ev.player, &skills, &cfg, None, 0, false);
         if !skills.show_bar {
             ev.player.send_system_message(
                 rgb_text(
@@ -1900,13 +2737,17 @@ impl EventHandler<PlayerJoinEvent> for JoinHandler {
 struct RespawnHandler;
 
 impl EventHandler<PlayerRespawnEvent> for RespawnHandler {
-    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerRespawnEvent>) {
+    async fn handle(&self, server: Server, event: EventRef<'_, PlayerRespawnEvent>) {
         let Ok(ev) = event.get() else { return };
-        clear_pending_consume(&uuid_key(ev.player.get_id()));
+        let key = uuid_key(ev.player.get_id());
+        clear_pending_consume(&key);
         let cfg = current_config();
-        let skills = load_player_skills(&ev.player, cfg.hotbar_bar_default).await;
-        sync_player_attributes(&ev.player, &skills).await;
-        update_bar_cache(&ev.player, &skills, &cfg, None, 0);
+        let (skills, totals) = ensure_cached_skills(&ev.player, cfg.hotbar_bar_default).await;
+        sync_player_attributes(&ev.player, &totals).await;
+        if is_player_unauth(&server, key).await {
+            return;
+        }
+        update_bar_cache_with_auth(&ev.player, &skills, &cfg, None, 0, false);
         if !skills.show_bar {
             ev.player.send_system_message(
                 rgb_text(
@@ -1929,6 +2770,7 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
     async fn handle(&self, _server: Server, event: EventRef<'_, PlayerLeaveEvent>) {
         let Ok(ev) = event.get() else { return };
         let key = uuid_key(ev.player.get_id());
+        flush_and_evict_player(&ev.player).await;
         if let Ok(mut menus) = OPEN_MENUS.lock() {
             menus.remove(&key);
         }
@@ -1938,7 +2780,11 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
         if let Ok(mut guard) = BREAK_CHAIN_GUARD.lock() {
             guard.remove(&key);
         }
+        if let Ok(mut cd) = FISH_ENTITY_COOLDOWN.lock() {
+            cd.remove(&key);
+        }
         clear_pending_consume(&key);
+        clear_nxvar_player(key).await;
     }
 }
 
@@ -1951,7 +2797,7 @@ impl EventHandler<PlayerItemHeldEvent> for ItemHeldHandler {
             return;
         }
         let cfg = current_config();
-        let skills = load_player_skills(&ev.player, cfg.hotbar_bar_default).await;
+        let (_, totals) = ensure_cached_skills(&ev.player, cfg.hotbar_bar_default).await;
         let is_axe = match ev
             .player
             .get_inventory()
@@ -1961,7 +2807,7 @@ impl EventHandler<PlayerItemHeldEvent> for ItemHeldHandler {
             Some(item) => is_axe_item(&item).await,
             None => false,
         };
-        apply_axe_attributes(&ev.player, &skills, is_axe);
+        apply_axe_attributes_totals(&ev.player, &totals, is_axe);
     }
 }
 
@@ -1979,8 +2825,8 @@ impl EventHandler<PlayerSwapHandsEvent> for SwapHandsHandler {
                 return;
             };
             let cfg = current_config();
-            let skills = load_player_skills(&player, cfg.hotbar_bar_default).await;
-            apply_axe_attributes(&player, &skills, is_holding_axe(&player).await);
+            let (_, totals) = ensure_cached_skills(&player, cfg.hotbar_bar_default).await;
+            apply_axe_attributes_totals(&player, &totals, is_holding_axe(&player).await);
         });
     }
 }
@@ -1995,8 +2841,8 @@ impl EventHandler<InventoryCloseEvent> for InventoryCloseHandler {
             menus.remove(&key);
         }
         let cfg = current_config();
-        let skills = load_player_skills(&ev.player, cfg.hotbar_bar_default).await;
-        apply_axe_attributes(&ev.player, &skills, is_holding_axe(&ev.player).await);
+        let (_, totals) = ensure_cached_skills(&ev.player, cfg.hotbar_bar_default).await;
+        apply_axe_attributes_totals(&ev.player, &totals, is_holding_axe(&ev.player).await);
     }
 }
 
@@ -2038,21 +2884,24 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
         }
 
         let cfg = current_config();
-        let mut skills = load_player_skills(&player, cfg.hotbar_bar_default).await;
 
         if slot == SLOT_POINTS {
-            skills.show_bar = !skills.show_bar;
-            save_player_skills(&player, &skills).await;
+            let (_, skills, _) = mutate_player_skills(&player, cfg.hotbar_bar_default, |s| {
+                s.show_bar = !s.show_bar;
+                ((), false, true)
+            })
+            .await;
+            flush_player_skills(&player).await;
             if skills.show_bar {
                 let msg = tr(
                     cfg.lang,
                     "Bar level di atas hotbar ditampilkan.",
                     "Hotbar progress bar enabled.",
                 );
-                mark_flash(&player, &skills, &cfg, active_branch, rgb_text(msg, COLOR_CREAM));
+                mark_flash(&server, &player, &skills, &cfg, active_branch, rgb_text(msg, COLOR_CREAM)).await;
                 player.send_system_message(rgb_text(msg, COLOR_CREAM), false);
             } else {
-                update_bar_cache(&player, &skills, &cfg, active_branch, 0);
+                update_bar_cache(&server, &player, &skills, &cfg, active_branch, 0).await;
                 let msg = tr(
                     cfg.lang,
                     "Bar level di atas hotbar disembunyikan. Ketik /sk bar untuk menampilkan lagi.",
@@ -2066,27 +2915,40 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
         }
 
         if slot == SLOT_VEIN_TOGGLE {
-            let (msg, color) =
-                toggle_active_ability(&player, &mut skills, &cfg, ActiveToggle::Vein).await;
+            let ((msg, color), skills, _) =
+                mutate_player_skills(&player, cfg.hotbar_bar_default, |s| {
+                    let res = apply_active_toggle(s, &cfg, ActiveToggle::Vein);
+                    (res, false, true)
+                })
+                .await;
+            flush_player_skills(&player).await;
             player.play_sound(Sound::UiButtonClick, SoundCategory::Ui, 0.55, 1.05);
-            mark_flash(&player, &skills, &cfg, active_branch, rgb_text(&msg, color));
+            mark_flash(&server, &player, &skills, &cfg, active_branch, rgb_text(&msg, color)).await;
             refresh_menu(&player, &skills, &cfg, active_branch, active_page, false).await;
             return;
         }
 
         if slot == SLOT_FELLER_TOGGLE {
-            let (msg, color) =
-                toggle_active_ability(&player, &mut skills, &cfg, ActiveToggle::Feller).await;
+            let ((msg, color), skills, _) =
+                mutate_player_skills(&player, cfg.hotbar_bar_default, |s| {
+                    let res = apply_active_toggle(s, &cfg, ActiveToggle::Feller);
+                    (res, false, true)
+                })
+                .await;
+            flush_player_skills(&player).await;
             player.play_sound(Sound::UiButtonClick, SoundCategory::Ui, 0.55, 1.05);
-            mark_flash(&player, &skills, &cfg, active_branch, rgb_text(&msg, color));
+            mark_flash(&server, &player, &skills, &cfg, active_branch, rgb_text(&msg, color)).await;
             refresh_menu(&player, &skills, &cfg, active_branch, active_page, false).await;
             return;
         }
 
         if slot == SLOT_RESET {
+            let now = now_unix_secs();
+            let (skills, _) = ensure_cached_skills(&player, cfg.hotbar_bar_default).await;
             if skills.spent_points() == 0 {
                 player.play_sound(Sound::EntityVillagerNo, SoundCategory::Ui, 0.6, 1.0);
                 mark_flash(
+                    &server,
                     &player,
                     &skills,
                     &cfg,
@@ -2099,10 +2961,10 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
                         ),
                         COLOR_MUTED,
                     ),
-                );
+                )
+                .await;
                 return;
             }
-            let now = now_unix_secs();
             let wait_secs =
                 reset_cooldown_remaining(skills.last_reset_epoch, now, cfg.reset_cooldown_secs);
             if wait_secs > 0 {
@@ -2111,7 +2973,7 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
                     Lang::Id => format!("Tunggu {wait_secs} detik sebelum reset lagi."),
                     Lang::En => format!("Wait {wait_secs}s before resetting again."),
                 };
-                mark_flash(&player, &skills, &cfg, active_branch, rgb_text(&msg, COLOR_WARN));
+                mark_flash(&server, &player, &skills, &cfg, active_branch, rgb_text(&msg, COLOR_WARN)).await;
                 return;
             }
             if !confirm_reset {
@@ -2119,12 +2981,38 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
                 refresh_menu(&player, &skills, &cfg, active_branch, active_page, true).await;
                 return;
             }
-            let refunded = skills.reset_ranks();
-            skills.last_reset_epoch = now;
-            save_player_skills(&player, &skills).await;
-            sync_player_attributes(&player, &skills).await;
-            sync_leaderboard_entry(&player, &skills, &cfg, true);
+            let (res, skills, totals) =
+                mutate_player_skills(&player, cfg.hotbar_bar_default, |s| {
+                    let wait = reset_cooldown_remaining(s.last_reset_epoch, now, cfg.reset_cooldown_secs);
+                    if wait > 0 {
+                        return (Err(wait), false, false);
+                    }
+                    let refunded = s.reset_ranks();
+                    if refunded > 0 {
+                        s.last_reset_epoch = now;
+                    }
+                    (Ok(refunded), refunded > 0, refunded > 0)
+                })
+                .await;
+            let refunded = match res {
+                Err(wait) => {
+                    player.play_sound(Sound::EntityVillagerNo, SoundCategory::Ui, 0.6, 1.0);
+                    let msg = match cfg.lang {
+                        Lang::Id => format!("Tunggu {wait} detik sebelum reset lagi."),
+                        Lang::En => format!("Wait {wait}s before resetting again."),
+                    };
+                    mark_flash(&server, &player, &skills, &cfg, active_branch, rgb_text(&msg, COLOR_WARN)).await;
+                    return;
+                }
+                Ok(r) => r,
+            };
+            if refunded > 0 {
+                flush_player_skills(&player).await;
+                sync_player_attributes(&player, &totals).await;
+                sync_leaderboard_entry(&player, &skills, &cfg, true);
+            }
             mark_flash(
+                &server,
                 &player,
                 &skills,
                 &cfg,
@@ -2136,7 +3024,8 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
                     },
                     COLOR_CREAM,
                 ),
-            );
+            )
+            .await;
             player.play_sound(Sound::BlockAnvilUse, SoundCategory::Ui, 0.7, 1.0);
             refresh_menu(&player, &skills, &cfg, active_branch, active_page, false).await;
             return;
@@ -2144,14 +3033,16 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
 
         let Some(branch) = active_branch else {
             if let Some(target_branch) = Branch::from_hub_slot(slot) {
+                let (skills, _) = ensure_cached_skills(&player, cfg.hotbar_bar_default).await;
                 player.play_sound(Sound::UiButtonClick, SoundCategory::Ui, 0.6, 1.15);
-                update_bar_cache(&player, &skills, &cfg, Some(target_branch), 0);
+                update_bar_cache(&server, &player, &skills, &cfg, Some(target_branch), 0).await;
                 refresh_menu(&player, &skills, &cfg, Some(target_branch), 0, false).await;
             }
             return;
         };
 
         if slot == SLOT_BACK_TO_HUB {
+            let (skills, _) = ensure_cached_skills(&player, cfg.hotbar_bar_default).await;
             player.play_sound(Sound::UiButtonClick, SoundCategory::Ui, 0.55, 0.95);
             refresh_menu(&player, &skills, &cfg, None, 0, false).await;
             return;
@@ -2159,6 +3050,7 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
 
         if slot == SLOT_PREV_PAGE {
             if active_page > 0 {
+                let (skills, _) = ensure_cached_skills(&player, cfg.hotbar_bar_default).await;
                 player.play_sound(Sound::UiButtonClick, SoundCategory::Ui, 0.55, 0.95);
                 refresh_menu(&player, &skills, &cfg, Some(branch), active_page - 1, false).await;
             }
@@ -2167,6 +3059,7 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
 
         if slot == SLOT_NEXT_PAGE {
             if active_page + 1 < branch.page_count() {
+                let (skills, _) = ensure_cached_skills(&player, cfg.hotbar_bar_default).await;
                 player.play_sound(Sound::UiButtonClick, SoundCategory::Ui, 0.55, 1.15);
                 refresh_menu(&player, &skills, &cfg, Some(branch), active_page + 1, false).await;
             }
@@ -2175,6 +3068,7 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
 
         if slot == SLOT_JUMP_BACK && branch.page_count() > 5 {
             if active_page > 0 {
+                let (skills, _) = ensure_cached_skills(&player, cfg.hotbar_bar_default).await;
                 player.play_sound(Sound::UiButtonClick, SoundCategory::Ui, 0.55, 0.9);
                 refresh_menu(
                     &player,
@@ -2192,6 +3086,7 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
         if slot == SLOT_JUMP_NEXT && branch.page_count() > 5 {
             let max_idx = branch.page_count() - 1;
             if active_page < max_idx {
+                let (skills, _) = ensure_cached_skills(&player, cfg.hotbar_bar_default).await;
                 player.play_sound(Sound::UiButtonClick, SoundCategory::Ui, 0.55, 1.2);
                 refresh_menu(
                     &player,
@@ -2210,19 +3105,26 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
             return;
         };
 
-        match skills.try_upgrade_with_cfg(
-            def.idx,
-            cfg.starting_points,
-            cfg.points_per_level,
-            cfg.max_level,
-            cfg.base_xp_per_level,
-            cfg.xp_step_per_level,
-            cfg.mastery_unlock_page1,
-            cfg.mastery_unlock_page2,
-        ) {
+        let (res, skills, totals) = mutate_player_skills(&player, cfg.hotbar_bar_default, |s| {
+            let result = s.try_upgrade_with_cfg(
+                def.idx,
+                cfg.starting_points,
+                cfg.points_per_level,
+                cfg.max_level,
+                cfg.base_xp_per_level,
+                cfg.xp_step_per_level,
+                cfg.mastery_unlock_page1,
+                cfg.mastery_unlock_page2,
+            );
+            let ok = result.is_ok();
+            (result, ok, ok)
+        })
+        .await;
+
+        match res {
             Ok(new_rank) => {
-                save_player_skills(&player, &skills).await;
-                sync_player_attributes(&player, &skills).await;
+                flush_player_skills(&player).await;
+                sync_player_attributes(&player, &totals).await;
                 sync_leaderboard_entry(&player, &skills, &cfg, true);
                 let pitch = 0.95 + (new_rank as f32 * 0.05);
                 player.play_sound(
@@ -2250,12 +3152,14 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
                     ),
                 };
                 mark_flash(
+                    &server,
                     &player,
                     &skills,
                     &cfg,
                     Some(branch),
                     rgb_text(&msg, branch_color(def.branch)),
-                );
+                )
+                .await;
                 refresh_menu(&player, &skills, &cfg, Some(branch), active_page, false).await;
             }
             Err(err) => {
@@ -2267,8 +3171,12 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
                         Lang::En => format!("{name} is already at max rank."),
                     },
                     UpgradeError::MinTotalSpent(min) => match cfg.lang {
-                        Lang::Id => format!("Butuh total {min} poin terpakai untuk membuka {name}."),
-                        Lang::En => format!("Requires {min} total points spent to unlock {name}."),
+                        Lang::Id => {
+                            format!("Butuh {min} poin cabang lain terpakai untuk membuka {name}.")
+                        }
+                        Lang::En => {
+                            format!("Requires {min} points spent in other branches to unlock {name}.")
+                        }
                     },
                     UpgradeError::Locked(locked_idx) => {
                         let reqs = &skill_def(locked_idx).requires;
@@ -2291,12 +3199,14 @@ impl EventHandler<InventoryClickEvent> for InventoryClickHandler {
                     .to_string(),
                 };
                 mark_flash(
+                    &server,
                     &player,
                     &skills,
                     &cfg,
                     Some(branch),
                     rgb_text(&msg, COLOR_WARN),
-                );
+                )
+                .await;
                 if confirm_reset {
                     refresh_menu(&player, &skills, &cfg, Some(branch), active_page, false).await;
                 }
@@ -2316,22 +3226,78 @@ async fn give_bonus(player: &Player, item_key: &str) {
     );
 }
 
+fn piston_dir_offset(raw: &str) -> Option<(i32, i32, i32)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "north" => Some((0, 0, -1)),
+        "south" => Some((0, 0, 1)),
+        "east" => Some((1, 0, 0)),
+        "west" => Some((-1, 0, 0)),
+        "up" => Some((0, 1, 0)),
+        "down" => Some((0, -1, 0)),
+        _ => None,
+    }
+}
+
+struct PistonExtendHandler;
+
+impl EventHandler<BlockPistonExtendEvent> for PistonExtendHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, BlockPistonExtendEvent>) {
+        let Ok(ev) = event.get() else { return };
+        if ev.cancelled || ev.blocks.is_empty() || !current_config().anti_exploit_placed_blocks {
+            return;
+        }
+        let Some((dx, dy, dz)) = piston_dir_offset(&ev.direction) else {
+            return;
+        };
+        let world_id = ev.target_world.get_id();
+        if let Ok(mut cache) = PLACED_BLOCKS.lock() {
+            cache.shift_blocks(&world_id, &ev.blocks, dx, dy, dz);
+        }
+    }
+}
+
+struct PistonRetractHandler;
+
+impl EventHandler<BlockPistonRetractEvent> for PistonRetractHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, BlockPistonRetractEvent>) {
+        let Ok(ev) = event.get() else { return };
+        if ev.cancelled || ev.blocks.is_empty() || !current_config().anti_exploit_placed_blocks {
+            return;
+        }
+        let state_id = ev.target_world.get_block_state_id(ev.block_pos);
+        let props = world::get_block_properties(state_id);
+        let Some((_, facing)) = props.iter().find(|(k, _)| k == "facing") else {
+            return;
+        };
+        let Some((fx, fy, fz)) = piston_dir_offset(facing) else {
+            return;
+        };
+        let world_id = ev.target_world.get_id();
+        if let Ok(mut cache) = PLACED_BLOCKS.lock() {
+            cache.shift_blocks(&world_id, &ev.blocks, -fx, -fy, -fz);
+        }
+    }
+}
+
 struct BlockPlaceHandler;
 
 impl EventHandler<BlockPlaceEvent> for BlockPlaceHandler {
     async fn handle(&self, _server: Server, event: EventRef<'_, BlockPlaceEvent>) {
         let Ok(ev) = event.get() else { return };
-        if ev.cancelled || !current_config().anti_exploit_placed_blocks {
+        let cfg = current_config();
+        if ev.cancelled || !cfg.anti_exploit_placed_blocks {
             return;
         }
-        let key = (
-            ev.player.get_world().get_id(),
-            ev.block_pos.x,
-            ev.block_pos.y,
-            ev.block_pos.z,
-        );
+        // Exclude Creative builders so they cannot flood or evict Survival anti-exploit entries.
+        if cfg.disable_in_creative && ev.player.get_gamemode() == GameMode::Creative {
+            return;
+        }
+        if classify_block(&ev.block_placed).is_none() {
+            return;
+        }
+        let world_id = ev.player.get_world().get_id();
         if let Ok(mut cache) = PLACED_BLOCKS.lock() {
-            cache.record(key);
+            cache.record(&world_id, ev.block_pos.x, ev.block_pos.y, ev.block_pos.z);
         }
     }
 }
@@ -2358,11 +3324,10 @@ impl EventHandler<BlockBreakEvent> for BlockBreakHandler {
         let (x, y, z) = (ev.block_pos.x, ev.block_pos.y, ev.block_pos.z);
         let world_id = ev.target_world.get_id();
         if cfg.anti_exploit_placed_blocks {
-            let block_key = (world_id.clone(), x, y, z);
             let was_player_placed = PLACED_BLOCKS
                 .lock()
                 .ok()
-                .is_some_and(|mut cache| cache.take(&block_key));
+                .is_some_and(|mut cache| cache.take(&world_id, x, y, z));
             if was_player_placed {
                 return;
             }
@@ -2384,8 +3349,15 @@ impl EventHandler<BlockBreakEvent> for BlockBreakHandler {
             }
         }
 
-        let pre_skills = load_player_skills(&player, cfg.hotbar_bar_default).await;
-        let pre_totals = pre_skills.compute_totals();
+        let (pre_skills, pre_totals) = ensure_cached_skills(&player, cfg.hotbar_bar_default).await;
+        let has_silk_touch = if kind == BlockDropKind::Ore
+            && bonus_ore_drop(&ev.block).is_some()
+            && pre_totals.extra_ore_x10 > 0
+        {
+            tool_has_silk_touch(&player).await
+        } else {
+            false
+        };
         let mut broken_positions = vec![ev.block_pos];
 
         if player.is_sneaking() {
@@ -2435,14 +3407,13 @@ impl EventHandler<BlockBreakEvent> for BlockBreakHandler {
             }
         }
 
+        // Re-read and mutate the authoritative cache after awaiting break_chain_blocks.
         let total_base_xp = base_xp.saturating_mul(broken_positions.len() as u64);
-        let (skills, _) =
-            grant_xp_loaded(&server_ref, &player, branch, total_base_xp, pre_skills, cfg).await;
-        let totals = skills.compute_totals();
+        let (skills, totals, _) = grant_xp(&server_ref, &player, branch, total_base_xp).await;
 
         match kind {
             BlockDropKind::Ore => {
-                if let Some(drop_key) = bonus_ore_drop(&ev.block) {
+                if !has_silk_touch && let Some(drop_key) = bonus_ore_drop(&ev.block) {
                     let chance = totals.extra_ore_x10;
                     for pos in &broken_positions {
                         if should_proc_bonus_x10(pos.x, pos.y, pos.z, skills.xp, chance) {
@@ -2458,8 +3429,9 @@ impl EventHandler<BlockBreakEvent> for BlockBreakHandler {
                 {
                     give_bonus(&player, drop_key).await;
                 }
-                if should_proc_bonus_x10(x + 7, y, z - 3, skills.xp, totals.buried_nugget_x10) {
-                    let nugget = pick_from(&["iron_nugget", "gold_nugget"], x, z, skills.xp);
+                if should_proc_bonus_x10(x + 7, y, z - 3, skills.xp, totals.buried_nugget_x10)
+                    && let Some(nugget) = pick_from(&["iron_nugget", "gold_nugget"], x, z, skills.xp)
+                {
                     give_bonus(&player, nugget).await;
                 }
             }
@@ -2506,8 +3478,7 @@ impl EventHandler<PlayerHarvestBlockEvent> for HarvestHandler {
             return;
         }
         let block_name = ev.player.get_world().get_block(ev.block_pos).name;
-        let (skills, _) = grant_xp(&server_ref, &ev.player, Branch::Farming, cfg.xp_crop).await;
-        let totals = skills.compute_totals();
+        let (skills, totals, _) = grant_xp(&server_ref, &ev.player, Branch::Farming, cfg.xp_crop).await;
         let (x, y, z) = (ev.block_pos.x, ev.block_pos.y, ev.block_pos.z);
         if let Some(drop_key) = bonus_crop_drop(&block_name)
             && should_proc_bonus_x10(x + 3, y, z - 7, skills.xp, totals.extra_crop_x10)
@@ -2536,20 +3507,57 @@ impl EventHandler<PlayerFishEvent> for FishHandler {
         }
         let xp = match ev.state {
             PlayerFishState::CaughtFish => cfg.xp_fish_caught,
-            PlayerFishState::CaughtEntity => cfg.xp_fish_entity,
+            PlayerFishState::CaughtEntity => {
+                let Some(caught_id) = ev.caught_uuid else {
+                    return;
+                };
+                if server_ref.get_player_by_uuid(caught_id).is_some()
+                    || eq_item_key(&ev.caught_type, "player")
+                    || eq_item_key(&ev.caught_type, "armor_stand")
+                {
+                    return;
+                }
+                let is_living = ev
+                    .player
+                    .get_world()
+                    .get_entity_by_uuid(caught_id)
+                    .is_some_and(|e| e.as_living().is_some());
+                if !is_living {
+                    return;
+                }
+                let now = now_unix_secs();
+                let pkey = uuid_key(ev.player.get_id());
+                let on_cooldown = if let Ok(mut map) = FISH_ENTITY_COOLDOWN.lock() {
+                    if map
+                        .get(&pkey)
+                        .is_some_and(|&ts| now.saturating_sub(ts) < FISH_ENTITY_COOLDOWN_SECS)
+                    {
+                        true
+                    } else {
+                        map.insert(pkey, now);
+                        false
+                    }
+                } else {
+                    true
+                };
+                if on_cooldown {
+                    return;
+                }
+                cfg.xp_fish_entity
+            }
             PlayerFishState::Bite => cfg.xp_fish_bite,
             _ => return,
         };
         if xp == 0 {
             return;
         }
-        let (skills, _) = grant_xp(&server_ref, &ev.player, Branch::Fishing, xp).await;
+        let (skills, totals, _) = grant_xp(&server_ref, &ev.player, Branch::Fishing, xp).await;
         if ev.state == PlayerFishState::CaughtFish {
-            let totals = skills.compute_totals();
             let pos = ev.player.get_position();
             let (sx, sz) = (pos.0 as i32, pos.2 as i32);
-            if should_proc_bonus_x10(sx, pos.1 as i32, sz, skills.xp, totals.extra_fish_x10) {
-                let fish = pick_from(&["cod", "salmon", "tropical_fish"], sx, sz, skills.xp);
+            if should_proc_bonus_x10(sx, pos.1 as i32, sz, skills.xp, totals.extra_fish_x10)
+                && let Some(fish) = pick_from(&["cod", "salmon", "tropical_fish"], sx, sz, skills.xp)
+            {
                 give_bonus(&ev.player, fish).await;
             }
             if should_proc_bonus_x10(
@@ -2558,13 +3566,12 @@ impl EventHandler<PlayerFishEvent> for FishHandler {
                 sz - 9,
                 skills.xp,
                 totals.fish_treasure_x10,
+            ) && let Some(gem) = pick_from(
+                &["prismarine_crystals", "gold_nugget", "lapis_lazuli"],
+                sz,
+                sx,
+                skills.xp,
             ) {
-                let gem = pick_from(
-                    &["prismarine_crystals", "gold_nugget", "lapis_lazuli"],
-                    sz,
-                    sx,
-                    skills.xp,
-                );
                 give_bonus(&ev.player, gem).await;
             }
         }
@@ -2665,7 +3672,17 @@ struct DamageHandler;
 impl EventHandler<EntityDamageByEntityEvent> for DamageHandler {
     async fn handle(&self, server: Server, event: EventRef<'_, EntityDamageByEntityEvent>) {
         let Ok(mut ev) = event.get() else { return };
-        if ev.cancelled {
+        if ev.cancelled || !ev.damage.is_finite() || ev.damage <= 0.0 {
+            return;
+        }
+
+        let target = ev.target_world.get_entity_by_id(ev.entity_id);
+        let target_type = target.as_ref().map(|e| e.get_type());
+        let target_is_hostile = target_type.is_some_and(is_hostile_mob);
+        let is_projectile = ev.shooter_uuid.is_some();
+
+        // Projectiles cannot trigger melee axe bonuses or non-hostile wounded bonuses.
+        if is_projectile && !target_is_hostile {
             return;
         }
 
@@ -2683,25 +3700,33 @@ impl EventHandler<EntityDamageByEntityEvent> for DamageHandler {
         };
 
         let Some(player) = attacker else { return };
-        let target = ev.target_world.get_entity_by_id(ev.entity_id);
-        if target
-            .as_ref()
-            .is_some_and(|e| is_hostile_mob(e.get_type()))
-        {
-            record_hit(ev.entity_id, player.get_id());
+        if ev.entity_id == player.as_entity().get_id() as i32 {
+            return;
+        }
+        let cfg = current_config();
+        if cfg.disable_in_creative && player.get_gamemode() == GameMode::Creative {
+            return;
         }
 
-        let skills = load_player_skills(&player, current_config().hotbar_bar_default).await;
-        let totals = skills.compute_totals();
-        let holding_axe = is_holding_axe(&player).await;
-        apply_axe_attributes(&player, &skills, holding_axe);
+        if target_is_hostile {
+            let is_slime_like = matches!(target_type, Some(EntityType::Slime | EntityType::MagmaCube));
+            let world_id = ev.target_world.get_id();
+            record_hit(&world_id, ev.entity_id, player.get_id(), ev.damage, is_slime_like);
+        }
+
+        let (_, totals) = ensure_cached_skills(&player, cfg.hotbar_bar_default).await;
 
         let mut mult = 1.0f32;
-        if holding_axe && totals.axe_dmg_x10 > 0 {
-            mult += totals.axe_dmg_x10 as f32 / 1000.0;
+        if !is_projectile {
+            let holding_axe = is_holding_axe(&player).await;
+            apply_axe_attributes_totals(&player, &totals, holding_axe);
+            if holding_axe && totals.axe_dmg_x10 > 0 {
+                mult += totals.axe_dmg_x10 as f32 / 1000.0;
+            }
         }
         let wounded_pct = totals.wounded_bonus_damage_pct();
-        if wounded_pct > 0.0
+        if target_is_hostile
+            && wounded_pct > 0.0
             && let Some(living) = target.as_ref().and_then(|e| e.as_living())
             && living.get_health() < living.get_max_health()
         {
@@ -2719,9 +3744,12 @@ struct DeathHandler;
 impl EventHandler<EntityDeathEvent> for DeathHandler {
     async fn handle(&self, server: Server, event: EventRef<'_, EntityDeathEvent>) {
         let Ok(ev) = event.get() else { return };
-        let Some(attacker_uuid) = take_hit(ev.entity_id) else {
+        let Some((attacker_uuid, is_slime_like)) = take_hit(ev.entity_id) else {
             return;
         };
+        if is_slime_like && ev.dropped_exp <= 0 {
+            return;
+        }
         let Some(player) = server.get_player_by_uuid(attacker_uuid) else {
             return;
         };
@@ -2737,9 +3765,9 @@ impl EventHandler<EntityDeathEvent> for DeathHandler {
         if base_xp == 0 {
             return;
         }
-        let (skills, _) = grant_xp(&server, &player, Branch::Combat, base_xp).await;
+        let (_, totals, _) = grant_xp(&server, &player, Branch::Combat, base_xp).await;
 
-        let heal = skills.compute_totals().heal_on_kill_hp();
+        let heal = totals.heal_on_kill_hp();
         if heal > 0.0 {
             player.heal(heal).await;
             let pos = player.get_position();
@@ -2751,6 +3779,98 @@ impl EventHandler<EntityDeathEvent> for DeathHandler {
                 0.02,
             );
         }
+    }
+}
+
+fn build_suggestions(
+    req: &SuggestionRequest,
+    candidates: impl IntoIterator<Item = String>,
+) -> CommandSuggestions {
+    let end = (req.cursor as usize).min(req.input.len());
+    let start = (req.start as usize).min(end);
+    let typed = req
+        .input
+        .get(start..end)
+        .unwrap_or(&req.remaining)
+        .trim()
+        .to_ascii_lowercase();
+    let mut values: Vec<String> = Vec::new();
+    for val in candidates {
+        if (typed.is_empty() || val.to_ascii_lowercase().starts_with(&typed))
+            && !values.iter().any(|existing| existing.eq_ignore_ascii_case(&val))
+        {
+            values.push(val);
+        }
+    }
+    values.sort_by_key(|a| a.to_ascii_lowercase());
+    values.truncate(64);
+    CommandSuggestions {
+        start: req.start,
+        length: end.saturating_sub(start) as u32,
+        values: values
+            .into_iter()
+            .map(|value| CommandSuggestion {
+                value,
+                tooltip: None,
+            })
+            .collect(),
+    }
+}
+
+struct SkillsPlayerSuggest;
+impl CommandSuggestionHandler for SkillsPlayerSuggest {
+    async fn suggest(
+        &self,
+        sender: CommandSender,
+        server_ref: Server,
+        request: SuggestionRequest,
+    ) -> CommandSuggestions {
+        if !sender.is_console() && !sender.has_permission(PERM_ADMIN.to_string()).await {
+            return build_suggestions(&request, std::iter::empty());
+        }
+        let names = server_ref.get_all_players().into_iter().map(|p| p.get_name());
+        build_suggestions(&request, names)
+    }
+}
+
+struct SkillsBranchSuggest;
+impl CommandSuggestionHandler for SkillsBranchSuggest {
+    async fn suggest(
+        &self,
+        _sender: CommandSender,
+        _server: Server,
+        request: SuggestionRequest,
+    ) -> CommandSuggestions {
+        let lang = current_config().lang;
+        let names = Branch::ALL.into_iter().map(|b| match lang {
+            Lang::Id => b.command_name().to_string(),
+            Lang::En => b.command_name_en().to_string(),
+        });
+        build_suggestions(&request, names)
+    }
+}
+
+struct SkillsResetSuggest;
+impl CommandSuggestionHandler for SkillsResetSuggest {
+    async fn suggest(
+        &self,
+        sender: CommandSender,
+        server_ref: Server,
+        request: SuggestionRequest,
+    ) -> CommandSuggestions {
+        let lang = current_config().lang;
+        let mut names: Vec<String> = Branch::ALL
+            .into_iter()
+            .map(|b| match lang {
+                Lang::Id => b.command_name().to_string(),
+                Lang::En => b.command_name_en().to_string(),
+            })
+            .collect();
+        names.push("all".to_string());
+        if sender.is_console() || sender.has_permission(PERM_ADMIN.to_string()).await {
+            names.extend(server_ref.get_all_players().into_iter().map(|p| p.get_name()));
+        }
+        build_suggestions(&request, names)
     }
 }
 
@@ -2773,28 +3893,50 @@ impl Plugin for NxSkillsPlugin {
     }
 
     async fn on_load(&self, context: Context) -> Result<()> {
+        // Fallback runtime check if the loader does not reject missing metadata dependencies.
+        if !context
+            .get_server()
+            .get_all_permissions()
+            .iter()
+            .any(|p| p.node == "nxcore:use")
+        {
+            return Err(
+                "NXSkills requires NXCore (nxcore.wasm). Place nxcore.wasm in plugins/ and restart the server."
+                    .to_string(),
+            );
+        }
         let data_dir = PathBuf::from(context.get_data_folder());
         if let Ok(mut slot) = DATA_DIR.lock() {
             *slot = Some(data_dir.clone());
         }
         match load_or_create_config(&data_dir) {
             Ok(cfg) => {
-                DATA_DIR_WRITABLE.store(true, Ordering::Relaxed);
+                record_data_write_ok();
                 if let Ok(mut slot) = CONFIG.lock() {
-                    *slot = cfg;
+                    *slot = Arc::new(cfg);
                 }
             }
             Err(err) => {
-                DATA_DIR_WRITABLE.store(false, Ordering::Relaxed);
+                record_data_write_err(&err, "config.toml", now_unix_secs());
                 warn!(
-                    "{err} (path: {}); using default config and skipping disk writes.",
+                    "Using default config (path: {}).",
                     data_dir.display()
                 );
             }
         }
-        let board = load_leaderboard(&data_dir);
+        let _ = is_nxauth_loaded(&context.get_server(), true);
+        let (board, malformed_rows) = load_leaderboard(&data_dir);
+        if malformed_rows > 0 {
+            warn!("Skipped {malformed_rows} malformed row(s) in leaderboard.tsv (backed up to leaderboard.tsv.corrupt.bak).");
+        }
         if let Ok(mut slot) = LEADERBOARD.lock() {
             *slot = board;
+        }
+        let (placed_worlds, placed_blocks) = load_placed_blocks(&data_dir);
+        if !placed_blocks.is_empty()
+            && let Ok(mut cache) = PLACED_BLOCKS.lock()
+        {
+            cache.load_from(placed_worlds, placed_blocks);
         }
 
         context.register_permission(&Permission {
@@ -2817,22 +3959,17 @@ impl Plugin for NxSkillsPlugin {
             "skill".to_string(),
             "skilltree".to_string(),
         ];
-        let reset_branch_arg =
-            CommandNode::argument("branch", &ArgumentType::String(StringType::SingleWord))
-                .execute(SkillsResetCmd {
-                    target_branch: None,
-                    use_arg: true,
-                });
+        let reset_target_arg =
+            CommandNode::argument("target", &ArgumentType::String(StringType::SingleWord))
+                .suggest(SkillsResetSuggest)
+                .execute(SkillsResetCmd { use_arg: true });
         let mut cmd = Command::new(&names, "Open the NXSkills survival skill menu")
             .then(CommandNode::literal("info").execute(SkillsInfoCmd))
             .then(CommandNode::literal("top").execute(SkillsTopCmd))
             .then(
                 CommandNode::literal("reset")
-                    .then(reset_branch_arg)
-                    .execute(SkillsResetCmd {
-                        target_branch: None,
-                        use_arg: false,
-                    }),
+                    .then(reset_target_arg)
+                    .execute(SkillsResetCmd { use_arg: false }),
             )
             .then(CommandNode::literal("bar").execute(SkillsBarToggleCmd))
             .then(CommandNode::literal("vein").execute(SkillsToggleActiveCmd {
@@ -2883,9 +4020,11 @@ impl Plugin for NxSkillsPlugin {
                 .execute(SkillsAdminGrantCmd);
         let grant_target =
             CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                .suggest(SkillsPlayerSuggest)
                 .then(grant_amount);
         let addxp_branch =
             CommandNode::argument("branch", &ArgumentType::String(StringType::SingleWord))
+                .suggest(SkillsBranchSuggest)
                 .execute(SkillsAdminAddXpCmd {
                     use_branch_arg: true,
                 });
@@ -2897,20 +4036,16 @@ impl Plugin for NxSkillsPlugin {
                 });
         let addxp_target =
             CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
+                .suggest(SkillsPlayerSuggest)
                 .then(addxp_amount);
-        let reset_target =
-            CommandNode::argument("player", &ArgumentType::String(StringType::SingleWord))
-                .execute(SkillsAdminResetCmd);
-        let admin_node = CommandNode::literal("admin")
+        cmd = cmd
             .then(CommandNode::literal("grant").then(grant_target))
             .then(CommandNode::literal("addxp").then(addxp_target))
-            .then(CommandNode::literal("reset").then(reset_target))
-            .then(CommandNode::literal("reload").execute(SkillsAdminReloadCmd));
-
-        cmd = cmd.then(admin_node).execute(SkillsOpenCmd {
-            branch_override: None,
-            use_page_arg: false,
-        });
+            .then(CommandNode::literal("reload").execute(SkillsAdminReloadCmd))
+            .execute(SkillsOpenCmd {
+                branch_override: None,
+                use_page_arg: false,
+            });
         context.register_command(cmd, PERM_USE.to_string()).await;
 
         context.register_event_handler::<PlayerJoinEvent, _>(
@@ -2950,6 +4085,16 @@ impl Plugin for NxSkillsPlugin {
         );
         context.register_event_handler::<BlockPlaceEvent, _>(
             BlockPlaceHandler,
+            EventPriority::Normal,
+            false,
+        );
+        context.register_event_handler::<BlockPistonExtendEvent, _>(
+            PistonExtendHandler,
+            EventPriority::Normal,
+            false,
+        );
+        context.register_event_handler::<BlockPistonRetractEvent, _>(
+            PistonRetractHandler,
             EventPriority::Normal,
             false,
         );
@@ -2997,24 +4142,21 @@ impl Plugin for NxSkillsPlugin {
         let refresh_ticks = current_config().hotbar_bar_refresh_ticks;
         start_actionbar_task(refresh_ticks);
         info!(
-            "NXSkills v{PLUGIN_VERSION} (build {PLUGIN_BUILD}) by {PLUGIN_AUTHOR} loaded (requires NXCore; 8 branches, 80 nodes). Run /sk in-game."
+            "NXSkills v{PLUGIN_VERSION} by {PLUGIN_AUTHOR} loaded (requires NXCore; 8 branches, 80 nodes). Run /sk in-game."
         );
         Ok(())
     }
 
-    async fn on_unload(&self, _context: Context) -> Result<()> {
+    async fn on_unload(&self, context: Context) -> Result<()> {
         if let Ok(mut slot) = BAR_TASK_ID.lock()
             && let Some(task_id) = slot.take()
         {
             scheduler::cancel_task(task_id);
         }
-        if DATA_DIR_WRITABLE.load(Ordering::Relaxed)
-            && let (Some(dir), Ok(board)) = (current_data_dir(), LEADERBOARD.lock().map(|b| b.clone()))
-            && !board.is_empty()
-            && let Err(err) = save_leaderboard(&dir, &board)
-        {
-            warn!("{err}");
-        }
+        flush_all_dirty_players(&context.get_server()).await;
+        flush_placed_blocks_if_dirty(true);
+        let cfg = current_config();
+        flush_leaderboard_if_dirty(&cfg, true);
         Ok(())
     }
 }

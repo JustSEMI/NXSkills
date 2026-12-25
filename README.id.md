@@ -19,13 +19,13 @@ Alias: `/nxskills`, `/sk`, `/skills`, `/skill`, `/skilltree`
 - `/nxskills info`: menampilkan progres level dan bonus aktif
 - `/nxskills reset [cabang|all]`: mengembalikan poin skill (mengikuti cooldown reset)
 - `/nxskills version` (`/nxskills ver`) / `/nxskills help`: menampilkan versi atau bantuan
-- `/nxskills admin grant <player> <1-50>`: menambah poin bonus (OP atau konsol)
-- `/nxskills admin addxp <player> <1-50000> [cabang]`: menambah XP (OP atau konsol)
-- `/nxskills admin reset <player>` / `/nxskills admin reload`: reset pemain atau muat ulang config
+- `/nxskills grant <player> <1-50>`: menambah poin bonus (OP atau konsol)
+- `/nxskills addxp <player> <1-50000> [cabang]`: menambah XP (OP atau konsol)
+- `/nxskills reset <player>` / `/nxskills reload`: reset pemain atau muat ulang config
 
 ## Config
 
-Dibuat otomatis di `plugins/data/nxskills/config.toml`. Bahasa default adalah `lang = "en"` (ubah ke `"id"` untuk Bahasa Indonesia). Pengali XP, XP dasar tiap aksi, batas peluang Vein Miner/Tree Feller, mode Creative, dan notifikasi naik level bisa diatur lalu dimuat ulang dengan `/sk admin reload`.
+Dibuat otomatis di `plugins/data/nxskills/config.toml`. Bahasa default adalah `lang = "en"` (ubah ke `"id"` untuk Bahasa Indonesia). Pengali XP, XP dasar tiap aksi, batas peluang Vein Miner/Tree Feller, mode Creative, dan notifikasi naik level bisa diatur lalu dimuat ulang dengan `/sk reload`.
 
 ## Instalasi
 

@@ -73,8 +73,14 @@ pub fn strip_quotes(raw: &str) -> String {
 fn strip_inline_comment(line: &str) -> &str {
     let mut in_double = false;
     let mut in_single = false;
+    let mut escaped = false;
     for (idx, ch) in line.char_indices() {
+        if in_double && escaped {
+            escaped = false;
+            continue;
+        }
         match ch {
+            '\\' if in_double => escaped = true,
             '"' if !in_single => in_double = !in_double,
             '\'' if !in_double => in_single = !in_single,
             '#' if !in_double && !in_single => return &line[..idx],
@@ -82,6 +88,52 @@ fn strip_inline_comment(line: &str) -> &str {
         }
     }
     line
+}
+
+fn unescape_toml_basic(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_toml_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        unescape_toml_basic(&trimmed[1..trimmed.len() - 1])
+    } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn atomic_write(path: &Path, tmp_name: &str, content: &str) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(tmp_name);
+    fs::write(&tmp, content).map_err(|err| format!("failed to write temp file {tmp_name}: {err}"))?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to replace {}: {err}", path.display()));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -165,7 +217,7 @@ impl Default for PluginConfig {
             max_level: 200,
             base_xp_per_level: 35,
             xp_step_per_level: 10,
-            reset_cooldown_secs: 0,
+            reset_cooldown_secs: 300,
             mastery_unlock_page1: 20,
             mastery_unlock_page2: 50,
 
@@ -203,7 +255,7 @@ impl Default for PluginConfig {
             xp_crop: 5,
             xp_fish_caught: 16,
             xp_fish_entity: 10,
-            xp_fish_bite: 2,
+            xp_fish_bite: 0,
             xp_consume_food: 4,
             xp_vanilla_orb_cap: 40,
             xp_mob_kill_base: 10,
@@ -256,14 +308,29 @@ impl PluginConfig {
     }
 
     pub fn to_toml(&self) -> String {
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        const CONFIG_HEADER: &str = r#"#  _   ___  ______  _    _ _ _
+# | \ | \ \/ / ___|| | _(_) | |___
+# |  \| |\  /\___ \| |/ / | | / __|
+# | |\  |/  \ ___) |   <| | | \__ \
+# |_| \_/_/\_\____/|_|\_\_|_|_|___/
+#
+# Skill trees, passive perks, and XP progression for Pumpkin 0.3.0+ (requires NXCore)
+# Author: JustSEMI
+# Reload: /sk reload (hotbar_bar_refresh_ticks applies on restart)
+"#;
+        let esc = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\r', "\\r")
+                .replace('\n', "\\n")
+                .replace('\t', "\\t")
+        };
         format!(
-            "# NXSkills configuration by JustSEMI (requires NXCore)\n\
-             # Run /sk admin reload after editing this file.\n\
+            "{CONFIG_HEADER}\n\
              config_version = {}\n\
              \n\
              [general]\n\
-             # Language: \"en\" (English, default) or \"id\" (Indonesian)\n\
+             # Output language: \"en\" or \"id\" (default: \"en\")\n\
              lang = \"{}\"\n\
              # Skill points given to a brand-new player (0-100)\n\
              starting_points = {}\n\
@@ -742,13 +809,16 @@ impl PluginConfig {
                     }
                 }
                 "custom_levelup_title" => {
-                    self.custom_levelup_title = strip_quotes(val).replace("\\\"", "\"");
+                    self.custom_levelup_title = parse_toml_string(val);
                 }
                 "custom_levelup_subtitle" => {
-                    self.custom_levelup_subtitle = strip_quotes(val).replace("\\\"", "\"");
+                    self.custom_levelup_subtitle = parse_toml_string(val);
                 }
                 _ => {}
             }
+        }
+        if self.mastery_unlock_page2 < self.mastery_unlock_page1 {
+            self.mastery_unlock_page2 = self.mastery_unlock_page1;
         }
     }
 
@@ -767,6 +837,10 @@ pub fn leaderboard_path(data_dir: &Path) -> PathBuf {
     data_dir.join("leaderboard.tsv")
 }
 
+pub fn placed_blocks_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("placed_blocks.tsv")
+}
+
 pub fn load_or_create_config(data_dir: &Path) -> Result<PluginConfig, String> {
     if !data_dir.as_os_str().is_empty()
         && !data_dir.exists()
@@ -783,13 +857,14 @@ pub fn load_or_create_config(data_dir: &Path) -> Result<PluginConfig, String> {
         if cfg.config_version < CONFIG_VERSION {
             // Back up older flat configs once before writing newly added options.
             let backup = data_dir.join("config.toml.bak");
-            let _ = fs::write(&backup, &content);
+            fs::write(&backup, &content)
+                .map_err(|err| format!("failed to back up config.toml: {err}"))?;
             cfg.config_version = CONFIG_VERSION;
-            fs::write(&path, cfg.to_toml())
+            atomic_write(&path, "config.toml.tmp", &cfg.to_toml())
                 .map_err(|err| format!("failed to upgrade config.toml: {err}"))?;
         }
     } else {
-        fs::write(&path, cfg.to_toml())
+        atomic_write(&path, "config.toml.tmp", &cfg.to_toml())
             .map_err(|err| format!("failed to write config.toml: {err}"))?;
     }
     Ok(cfg)
@@ -804,12 +879,22 @@ pub struct LeaderboardEntry {
     pub spent: u32,
 }
 
-pub fn load_leaderboard(data_dir: &Path) -> std::collections::HashMap<String, LeaderboardEntry> {
+fn sanitize_tsv_field(raw: &str) -> String {
+    raw.replace(['\t', '\r', '\n'], "")
+}
+
+pub fn load_leaderboard(
+    data_dir: &Path,
+) -> (std::collections::HashMap<String, LeaderboardEntry>, usize) {
     let mut map = std::collections::HashMap::new();
     let Ok(text) = fs::read_to_string(leaderboard_path(data_dir)) else {
-        return map;
+        return (map, 0);
     };
+    let mut malformed = Vec::new();
     for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
         let mut parts = line.split('\t');
         let (Some(uuid), Some(name), Some(level), Some(xp), Some(spent)) = (
             parts.next(),
@@ -818,9 +903,11 @@ pub fn load_leaderboard(data_dir: &Path) -> std::collections::HashMap<String, Le
             parts.next().and_then(|s| s.parse::<u64>().ok()),
             parts.next().and_then(|s| s.parse::<u32>().ok()),
         ) else {
+            malformed.push(line);
             continue;
         };
         if uuid.is_empty() || name.is_empty() {
+            malformed.push(line);
             continue;
         }
         map.insert(
@@ -834,7 +921,12 @@ pub fn load_leaderboard(data_dir: &Path) -> std::collections::HashMap<String, Le
             },
         );
     }
-    map
+    let malformed_count = malformed.len();
+    if malformed_count > 0 {
+        let backup = data_dir.join("leaderboard.tsv.corrupt.bak");
+        let _ = fs::write(&backup, format!("{}\n", malformed.join("\n")));
+    }
+    (map, malformed_count)
 }
 
 pub fn save_leaderboard(
@@ -847,33 +939,89 @@ pub fn save_leaderboard(
     let mut rows: Vec<&LeaderboardEntry> = entries.values().collect();
     rows.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| b.xp.cmp(&a.xp)));
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(rows.len() * 64);
     for row in rows {
-        let clean_name = row.name.replace(['\t', '\r', '\n'], "");
+        let clean_uuid = sanitize_tsv_field(&row.uuid);
+        let clean_name = sanitize_tsv_field(&row.name);
+        if clean_uuid.is_empty() || clean_name.is_empty() {
+            continue;
+        }
         out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\n",
-            row.uuid, clean_name, row.level, row.xp, row.spent
+            "{clean_uuid}\t{clean_name}\t{}\t{}\t{}\n",
+            row.level, row.xp, row.spent
         ));
     }
 
-    let path = leaderboard_path(data_dir);
-    let tmp = data_dir.join("leaderboard.tsv.tmp");
-    fs::write(&tmp, out).map_err(|err| format!("failed to write temp leaderboard: {err}"))?;
-    if let Err(err) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("failed to save leaderboard: {err}"));
+    atomic_write(&leaderboard_path(data_dir), "leaderboard.tsv.tmp", &out)
+        .map_err(|err| format!("failed to save leaderboard: {err}"))
+}
+
+pub fn load_placed_blocks(data_dir: &Path) -> (Vec<String>, Vec<(u16, i32, i32, i32)>) {
+    let mut worlds = Vec::new();
+    let mut blocks = Vec::new();
+    let Ok(text) = fs::read_to_string(placed_blocks_path(data_dir)) else {
+        return (worlds, blocks);
+    };
+    for line in text.lines() {
+        let mut parts = line.split('\t');
+        match parts.next() {
+            Some("W") => {
+                if let (Some(id_s), Some(name)) = (parts.next(), parts.next())
+                    && let Ok(id) = id_s.parse::<usize>()
+                    && !name.is_empty()
+                {
+                    if worlds.len() <= id {
+                        worlds.resize(id + 1, String::new());
+                    }
+                    worlds[id] = name.to_string();
+                }
+            }
+            Some("B") => {
+                if let (Some(wid), Some(x), Some(y), Some(z)) = (
+                    parts.next().and_then(|s| s.parse::<u16>().ok()),
+                    parts.next().and_then(|s| s.parse::<i32>().ok()),
+                    parts.next().and_then(|s| s.parse::<i32>().ok()),
+                    parts.next().and_then(|s| s.parse::<i32>().ok()),
+                ) && worlds.get(wid as usize).is_some_and(|w| !w.is_empty())
+                {
+                    blocks.push((wid, x, y, z));
+                }
+            }
+            _ => {}
+        }
     }
-    Ok(())
+    (worlds, blocks)
+}
+
+pub fn save_placed_blocks(
+    data_dir: &Path,
+    worlds: &[String],
+    blocks: &[(u16, i32, i32, i32)],
+) -> Result<(), String> {
+    if !data_dir.as_os_str().is_empty() && !data_dir.exists() {
+        fs::create_dir_all(data_dir).map_err(|err| format!("failed to create data folder: {err}"))?;
+    }
+    let mut out = String::with_capacity(worlds.len() * 32 + blocks.len() * 20);
+    for (id, name) in worlds.iter().enumerate() {
+        let clean = sanitize_tsv_field(name);
+        if !clean.is_empty() {
+            out.push_str(&format!("W\t{id}\t{clean}\n"));
+        }
+    }
+    for &(wid, x, y, z) in blocks {
+        out.push_str(&format!("B\t{wid}\t{x}\t{y}\t{z}\n"));
+    }
+    atomic_write(&placed_blocks_path(data_dir), "placed_blocks.tsv.tmp", &out)
+        .map_err(|err| format!("failed to save placed blocks: {err}"))
 }
 
 pub fn top_entries(
     entries: &std::collections::HashMap<String, LeaderboardEntry>,
     limit: usize,
 ) -> Vec<LeaderboardEntry> {
-    let mut list: Vec<LeaderboardEntry> = entries.values().cloned().collect();
+    let mut list: Vec<&LeaderboardEntry> = entries.values().collect();
     list.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| b.xp.cmp(&a.xp)));
-    list.truncate(limit);
-    list
+    list.into_iter().take(limit).cloned().collect()
 }
 
 #[cfg(test)]
@@ -885,6 +1033,8 @@ mod tests {
         let mut cfg = PluginConfig::default();
         assert_eq!(cfg.lang, Lang::En);
         assert_eq!(cfg.points_per_level, 1);
+        assert_eq!(cfg.reset_cooldown_secs, 300);
+        assert_eq!(cfg.xp_fish_bite, 0);
         cfg.parse_into(
             "# old flat config\n\
              lang = \"id\"\n\
@@ -897,9 +1047,11 @@ mod tests {
              xp_mining_percent = 200\n\
              xp_rare_ore = 42 # custom comment\n\
              reset_cooldown_secs = 999999\n\
+             mastery_unlock_page1 = 60\n\
+             mastery_unlock_page2 = 40\n\
              vein_miner_enabled = false\n\
              levelup_sound = \"challenge\"\n\
-             custom_levelup_title = \"Lv {level}!\"\n\
+             custom_levelup_title = \"Lv \\\"{level}\\\" # kept\\nnext\\\\end\" # trailing\n\
              unknown_key = 999\n",
         );
         assert_eq!(cfg.config_version, 1);
@@ -913,10 +1065,12 @@ mod tests {
         assert_eq!(cfg.combined_xp_percent("combat"), 150);
         assert_eq!(cfg.xp_rare_ore, 42);
         assert_eq!(cfg.reset_cooldown_secs, 604_800);
+        assert_eq!(cfg.mastery_unlock_page1, 60);
+        assert_eq!(cfg.mastery_unlock_page2, 60);
         assert!(!cfg.vein_miner_enabled);
         assert!(cfg.tree_feller_enabled);
         assert_eq!(cfg.levelup_sound, SoundPreset::Challenge);
-        assert_eq!(cfg.custom_levelup_title, "Lv {level}!");
+        assert_eq!(cfg.custom_levelup_title, "Lv \"{level}\" # kept\nnext\\end");
         assert!(cfg.is_milestone_level(9, 10));
         assert!(cfg.is_milestone_level(8, 12));
         assert!(!cfg.is_milestone_level(11, 14));
@@ -928,8 +1082,50 @@ mod tests {
         assert_eq!(reparsed.points_per_level, 20);
         assert_eq!(reparsed.xp_mining_percent, 200);
         assert_eq!(reparsed.xp_rare_ore, 42);
+        assert_eq!(reparsed.mastery_unlock_page2, 60);
         assert_eq!(reparsed.levelup_sound, SoundPreset::Challenge);
-        assert_eq!(reparsed.custom_levelup_title, "Lv {level}!");
+        assert_eq!(reparsed.custom_levelup_title, "Lv \"{level}\" # kept\nnext\\end");
+    }
+
+    #[test]
+    fn placed_blocks_and_malformed_leaderboard_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("nxskills_cfg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let worlds = vec!["minecraft:overworld".to_string(), "minecraft:the_nether".to_string()];
+        let blocks = vec![(0u16, 1, 64, -2), (1u16, 10, 15, 20)];
+        save_placed_blocks(&dir, &worlds, &blocks).unwrap();
+        let (loaded_w, loaded_b) = load_placed_blocks(&dir);
+        assert_eq!(loaded_w, worlds);
+        assert_eq!(loaded_b, blocks);
+
+        fs::write(
+            leaderboard_path(&dir),
+            "badline\nu1\tAlice\t3\t120\t4\nu2\tBob\tnotnum\t1\t1\n",
+        )
+        .unwrap();
+        let (board, malformed) = load_leaderboard(&dir);
+        assert_eq!(board.len(), 1);
+        assert_eq!(malformed, 2);
+        assert!(dir.join("leaderboard.tsv.corrupt.bak").exists());
+
+        let mut dirty = std::collections::HashMap::new();
+        dirty.insert(
+            "u\t1".to_string(),
+            LeaderboardEntry {
+                uuid: "u\t1\n".to_string(),
+                name: "Al\rice\tX".to_string(),
+                level: 2,
+                xp: 50,
+                spent: 1,
+            },
+        );
+        save_leaderboard(&dir, &dirty).unwrap();
+        let saved = fs::read_to_string(leaderboard_path(&dir)).unwrap();
+        assert_eq!(saved, "u1\tAliceX\t2\t50\t1\n");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
