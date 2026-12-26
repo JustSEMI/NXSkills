@@ -1,6 +1,6 @@
 [package]
 name = "nxskills"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 authors = ["JustSEMI"]
 description = "Survival skill tree plugin (requires NXCore) with 80 uniquely named nodes across 8 branches, single-page 2x5 centered grids, 0.5% micro-scaling, Vein Miner & Tree Feller (50% max chance), and EN/ID support for Pumpkin."
@@ -12,7 +12,7 @@ categories = ["games"]
 crate-type = ["cdylib"]
 
 [dependencies]
-pumpkin-plugin-api = "0.3.0"
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", tag = "0.3.1+26.4.1-26.70" }
 tracing = "0.1"
 
 [profile.release]
