@@ -68,8 +68,27 @@ type CompactBlockKey = (u16, i32, i32, i32);
 
 const PLUGIN_AUTHOR: &str = "JustSEMI";
 const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
-const PERM_USE: &str = "nxskills:use";
-const PERM_ADMIN: &str = "nxskills:admin";
+const PERM_ROOT: &str = "nxskills:command";
+const PERM_MENU: &str = "nxskills:command.menu";
+const PERM_INFO: &str = "nxskills:command.info";
+const PERM_TOP: &str = "nxskills:command.top";
+const PERM_RESET: &str = "nxskills:command.reset";
+const PERM_RESET_OTHERS: &str = "nxskills:command.reset.others";
+const PERM_BAR: &str = "nxskills:command.bar";
+const PERM_VEIN: &str = "nxskills:command.vein";
+const PERM_FELLER: &str = "nxskills:command.feller";
+const PERM_HELP: &str = "nxskills:command.help";
+const PERM_GRANT: &str = "nxskills:command.grant";
+const PERM_ADDXP: &str = "nxskills:command.addxp";
+const PERM_RELOAD: &str = "nxskills:command.reload";
+
+async fn require_perm(sender: &CommandSender, node: &str) -> std::result::Result<(), CommandError> {
+    if sender.is_console() || sender.has_permission(node.to_string()).await {
+        Ok(())
+    } else {
+        Err(CommandError::PermissionDenied)
+    }
+}
 const MAX_TRACKED_HITS: usize = 512;
 const MAX_HIT_CONTRIBUTORS: usize = 4;
 const HIT_TTL_SECS: u64 = 30;
@@ -463,7 +482,7 @@ fn is_nxauth_loaded(server: &Server, force_refresh: bool) -> bool {
     let loaded = server
         .get_all_permissions()
         .iter()
-        .any(|p| p.node == "nxauth:use");
+        .any(|p| p.node.starts_with("nxauth:"));
     NXAUTH_LOADED.store(loaded, Ordering::Relaxed);
     NXAUTH_CHECKED_AT.store(now, Ordering::Relaxed);
     loaded
@@ -1893,6 +1912,7 @@ impl CommandHandler for SkillsOpenCmd {
         server: Server,
         args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        require_perm(&sender, PERM_MENU).await?;
         let Some(player) = sender.as_player() else {
             let lang = current_config().lang;
             sender.send_error(rgb_text(
@@ -1935,6 +1955,7 @@ impl CommandHandler for SkillsVersionCmd {
         server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        require_perm(&sender, PERM_HELP).await?;
         if let Some(player) = sender.as_player()
             && is_player_unauth(&server, uuid_key(player.get_id())).await
         {
@@ -1977,6 +1998,7 @@ impl CommandHandler for SkillsHelpCmd {
         server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        require_perm(&sender, PERM_HELP).await?;
         if let Some(player) = sender.as_player()
             && is_player_unauth(&server, uuid_key(player.get_id())).await
         {
@@ -2023,7 +2045,12 @@ impl CommandHandler for SkillsHelpCmd {
         for line in entries {
             sender.send_message(rgb_text(line, COLOR_CREAM));
         }
-        if sender.is_console() || sender.has_permission(PERM_ADMIN.to_string()).await {
+        if sender.is_console()
+            || sender.has_permission(PERM_GRANT.to_string()).await
+            || sender.has_permission(PERM_ADDXP.to_string()).await
+            || sender.has_permission(PERM_RESET_OTHERS.to_string()).await
+            || sender.has_permission(PERM_RELOAD.to_string()).await
+        {
             let admin_lines = match lang {
                 Lang::Id => [
                     "/nxskills grant <nama> <1-50> : tambah poin bonus (OP)",
@@ -2055,6 +2082,7 @@ impl CommandHandler for SkillsTopCmd {
         server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        require_perm(&sender, PERM_TOP).await?;
         if let Some(player) = sender.as_player()
             && is_player_unauth(&server, uuid_key(player.get_id())).await
         {
@@ -2117,6 +2145,7 @@ impl CommandHandler for SkillsInfoCmd {
         server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        require_perm(&sender, PERM_INFO).await?;
         let cfg = current_config();
         let Some(player) = sender.as_player() else {
             sender.send_error(rgb_text(
@@ -2162,6 +2191,7 @@ impl CommandHandler for SkillsBarToggleCmd {
         server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        require_perm(&sender, PERM_BAR).await?;
         let cfg = current_config();
         let Some(player) = sender.as_player() else {
             sender.send_error(rgb_text(
@@ -2243,6 +2273,11 @@ impl CommandHandler for SkillsToggleActiveCmd {
         server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
+        let node = match self.kind {
+            ActiveToggle::Vein => PERM_VEIN,
+            ActiveToggle::Feller => PERM_FELLER,
+        };
+        require_perm(&sender, node).await?;
         let cfg = current_config();
         let Some(player) = sender.as_player() else {
             sender.send_error(rgb_text(
@@ -2305,12 +2340,14 @@ impl CommandHandler for SkillsResetCmd {
             };
             let lower = raw.trim().to_ascii_lowercase();
             if lower == "all" || lower == "semua" {
+                require_perm(&sender, PERM_RESET).await?;
                 None
             } else if let Some(branch) = Branch::from_command_name(&lower) {
+                require_perm(&sender, PERM_RESET).await?;
                 Some(branch)
             } else {
                 // Non-branch argument runs admin player reset under a single Brigadier node.
-                if !sender.is_console() && !sender.has_permission(PERM_ADMIN.to_string()).await {
+                if !sender.is_console() && !sender.has_permission(PERM_RESET_OTHERS.to_string()).await {
                     return Err(CommandError::PermissionDenied);
                 }
                 let Some(target) = find_online_player_by_name(&server, &raw) else {
@@ -2477,7 +2514,7 @@ impl CommandHandler for SkillsAdminGrantCmd {
         server: Server,
         args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
-        if !sender.is_console() && !sender.has_permission(PERM_ADMIN.to_string()).await {
+        if !sender.is_console() && !sender.has_permission(PERM_GRANT.to_string()).await {
             return Err(CommandError::PermissionDenied);
         }
         let lang = current_config().lang;
@@ -2571,7 +2608,7 @@ impl CommandHandler for SkillsAdminAddXpCmd {
         server: Server,
         args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
-        if !sender.is_console() && !sender.has_permission(PERM_ADMIN.to_string()).await {
+        if !sender.is_console() && !sender.has_permission(PERM_ADDXP.to_string()).await {
             return Err(CommandError::PermissionDenied);
         }
         let lang = current_config().lang;
@@ -2655,7 +2692,7 @@ impl CommandHandler for SkillsAdminReloadCmd {
         server: Server,
         _args: ConsumedArgs,
     ) -> std::result::Result<i32, CommandError> {
-        if !sender.is_console() && !sender.has_permission(PERM_ADMIN.to_string()).await {
+        if !sender.is_console() && !sender.has_permission(PERM_RELOAD.to_string()).await {
             return Err(CommandError::PermissionDenied);
         }
         let prev_lang = current_config().lang;
@@ -3825,7 +3862,10 @@ impl CommandSuggestionHandler for SkillsPlayerSuggest {
         server_ref: Server,
         request: SuggestionRequest,
     ) -> CommandSuggestions {
-        if !sender.is_console() && !sender.has_permission(PERM_ADMIN.to_string()).await {
+        if !sender.is_console()
+            && !sender.has_permission(PERM_GRANT.to_string()).await
+            && !sender.has_permission(PERM_ADDXP.to_string()).await
+        {
             return build_suggestions(&request, std::iter::empty());
         }
         let names = server_ref.get_all_players().into_iter().map(|p| p.get_name());
@@ -3867,7 +3907,7 @@ impl CommandSuggestionHandler for SkillsResetSuggest {
             })
             .collect();
         names.push("all".to_string());
-        if sender.is_console() || sender.has_permission(PERM_ADMIN.to_string()).await {
+        if sender.is_console() || sender.has_permission(PERM_RESET_OTHERS.to_string()).await {
             names.extend(server_ref.get_all_players().into_iter().map(|p| p.get_name()));
         }
         build_suggestions(&request, names)
@@ -3898,7 +3938,7 @@ impl Plugin for NxSkillsPlugin {
             .get_server()
             .get_all_permissions()
             .iter()
-            .any(|p| p.node == "nxcore:use")
+            .any(|p| p.node.starts_with("nxcore:"))
         {
             return Err(
                 "NXSkills requires NXCore (nxcore.wasm). Place nxcore.wasm in plugins/ and restart the server."
@@ -3939,18 +3979,28 @@ impl Plugin for NxSkillsPlugin {
             cache.load_from(placed_worlds, placed_blocks);
         }
 
-        context.register_permission(&Permission {
-            node: PERM_USE.to_string(),
-            description: "Open and use the NXSkills menu".to_string(),
-            default: PermissionDefault::Allow,
-            children: Vec::new(),
-        })?;
-        context.register_permission(&Permission {
-            node: PERM_ADMIN.to_string(),
-            description: "Manage NXSkills points, resets, and config".to_string(),
-            default: PermissionDefault::Op(PermissionLevel::Two),
-            children: Vec::new(),
-        })?;
+        for (node, description, default) in [
+            (PERM_ROOT, "Access /nxskills root command", PermissionDefault::Allow),
+            (PERM_MENU, "Use /sk and /sk <branch> GUI", PermissionDefault::Allow),
+            (PERM_INFO, "Use /sk info", PermissionDefault::Allow),
+            (PERM_TOP, "Use /sk top", PermissionDefault::Allow),
+            (PERM_RESET, "Use /sk reset [branch|all] for yourself", PermissionDefault::Allow),
+            (PERM_RESET_OTHERS, "Use /sk reset <player>", PermissionDefault::Op(PermissionLevel::Two)),
+            (PERM_BAR, "Use /sk bar", PermissionDefault::Allow),
+            (PERM_VEIN, "Use /sk vein", PermissionDefault::Allow),
+            (PERM_FELLER, "Use /sk feller", PermissionDefault::Allow),
+            (PERM_HELP, "Use /sk help and /sk version", PermissionDefault::Allow),
+            (PERM_GRANT, "Use /sk grant <player> <points>", PermissionDefault::Op(PermissionLevel::Two)),
+            (PERM_ADDXP, "Use /sk addxp <player> <xp> [branch]", PermissionDefault::Op(PermissionLevel::Two)),
+            (PERM_RELOAD, "Use /sk reload", PermissionDefault::Op(PermissionLevel::Two)),
+        ] {
+            context.register_permission(&Permission {
+                node: node.to_string(),
+                description: description.to_string(),
+                default,
+                children: Vec::new(),
+            })?;
+        }
 
         let names = vec![
             "nxskills".to_string(),
@@ -4046,7 +4096,7 @@ impl Plugin for NxSkillsPlugin {
                 branch_override: None,
                 use_page_arg: false,
             });
-        context.register_command(cmd, PERM_USE.to_string()).await;
+        context.register_command(cmd, PERM_ROOT.to_string()).await;
 
         context.register_event_handler::<PlayerJoinEvent, _>(
             JoinHandler,

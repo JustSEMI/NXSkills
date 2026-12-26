@@ -5,7 +5,7 @@
 Plugin pohon skill survival untuk Pumpkin `0.3.0+`, dibuat oleh **JustSEMI**. Wajib menggunakan **`NXCore`**.
 
 - Lisensi: MIT | Target: `wasm32-wasip3`
-- Izin: `nxskills:use` (default allow), `nxskills:admin` (OP level 2)
+- Izin: `nxskills:command` (default allow), `nxskills:command.menu` (allow), `nxskills:command.info` (allow), `nxskills:command.top` (allow), `nxskills:command.reset` (allow), `nxskills:command.bar` (allow), `nxskills:command.vein` (allow), `nxskills:command.feller` (allow), `nxskills:command.help` (allow), `nxskills:command.reset.others` (OP level 2), `nxskills:command.grant` (OP level 2), `nxskills:command.addxp` (OP level 2), `nxskills:command.reload` (OP level 2)
 - Fitur: 8 cabang x 10 node (total 80 node, 1 halaman per cabang, maks 800 poin), progress bar di atas hotbar, Vein Miner dan Tree Feller saat jongkok (batas peluang default 50%), Lifesteal, leaderboard, serta proteksi anti-exploit.
 
 ## Perintah
